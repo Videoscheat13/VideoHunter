@@ -30,7 +30,7 @@ The exe isn't code-signed, so Windows may say "Windows protected your PC" the fi
 - **Louder sound**: quiet videos and music are turned up without crackling. Turn it off under **Settings → Sound**.
 - **Subtitles**: Danish, English, both or all, saved inside the video file when the site has them.
 - **History**: a list of what you have downloaded, kept only on your PC.
-- **Browser button**: an extension for Chrome and Edge that sends the page you are on to VideoHunter. Set it up under **Settings → Browser button**.
+- **Browser button**: an extension for Chrome, Edge, Helium and similar browsers that sends the page you are on to VideoHunter, which starts looking right away. Set it to **Automatic** to add every video you watch in the browser to the list, newest first, while VideoHunter is open. Set it up under **Settings → Browser button**. The extension asks to read web pages, because it has to notice when a video plays. It only passes the link on to VideoHunter on your PC, which then looks the video up.
 - **Updates itself**: when it opens, VideoHunter asks GitHub for a newer version, checks the file's SHA-256, and installs it for the next start. Turn it off under **Settings → VideoHunter**.
 
 VideoHunter doesn't get around payment or copy protection (DRM). If a site only gives out a short preview, the video is marked **Preview only**. Download only what you have the right to.

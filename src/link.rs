@@ -3,6 +3,9 @@
 //! Udvidelsen taler kun med VideoHunter gennem browserens "native messaging": browseren starter
 //! VideoHunter.exe, som får ét link, lægger det i en mappe og lukker igen. Der åbnes ingen port, og
 //! kun vores egen udvidelse har lov. Et link bliver kun søgt på, aldrig hentet af sig selv.
+//!
+//! Er knappen sat til automatisk, sender udvidelsen selv de videoer, man ser. De tages kun imod,
+//! når vinduet er åbent, og de henter det ikke frem.
 
 use crate::engine::is_link;
 use crate::renew::own_exe;
@@ -20,9 +23,10 @@ const HOST: &str = "com.videohenter.app";
 /// Følger af "key" i manifest.json.
 const EXTENSION: &str = "eeddepklbbnfdbchnoeflidjgmpcklgi";
 const BROWSERS: [&str; 2] = [r"HKCU\Software\Google\Chrome\NativeMessagingHosts", r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts"];
-const FILES: [(&str, &[u8]); 6] = [
+const FILES: [(&str, &[u8]); 7] = [
     ("manifest.json", include_bytes!("../extension/manifest.json")),
     ("background.js", include_bytes!("../extension/background.js")),
+    ("watch.js", include_bytes!("../extension/watch.js")),
     ("icon16.png", include_bytes!("../extension/icon16.png")),
     ("icon32.png", include_bytes!("../extension/icon32.png")),
     ("icon48.png", include_bytes!("../extension/icon48.png")),
@@ -68,20 +72,32 @@ pub fn claim() -> Option<File> {
     OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(home().join("open.lock")).ok()
 }
 
+/// Et link fra browseren. `auto`: udvidelsen sendte det selv, fordi videoen blev set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sent {
+    pub url: String,
+    pub auto: bool,
+}
+
 /// Lægger et link til vinduet. Giver, om der er et vindue åbent til at tage det.
-pub fn deliver(link: &str) -> std::io::Result<bool> {
+pub fn deliver(link: &str, auto: bool) -> std::io::Result<bool> {
     let dir = home().join("inbox");
     fs::create_dir_all(&dir)?;
     let name = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let part = dir.join(format!("{name}-{}.part", std::process::id()));
     fs::write(&part, link)?;
-    fs::rename(&part, part.with_extension("link"))?;
+    fs::rename(&part, part.with_extension(if auto { "auto" } else { "link" }))?;
     Ok(claim().is_none())
 }
 
+/// Ligger der et link, som vinduet ikke har taget endnu?
+pub fn waiting() -> bool {
+    fs::read_dir(home().join("inbox")).is_ok_and(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "link")))
+}
+
 /// De links, der er kommet siden sidst, ældste først.
-pub fn collect() -> Vec<String> {
-    let mut files: Vec<PathBuf> = fs::read_dir(home().join("inbox")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "link")).collect();
+pub fn collect() -> Vec<Sent> {
+    let mut files: Vec<PathBuf> = fs::read_dir(home().join("inbox")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "link" || x == "auto")).collect();
     files.sort();
     let mut links = Vec::new();
     for f in files {
@@ -89,7 +105,7 @@ pub fn collect() -> Vec<String> {
         let fresh = fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_none_or(|a| a < Duration::from_secs(120));
         let text = fs::read_to_string(&f).unwrap_or_default();
         if fs::remove_file(&f).is_ok() && fresh && is_link(text.trim()) {
-            links.push(text.trim().to_string());
+            links.push(Sent { url: text.trim().to_string(), auto: f.extension().is_some_and(|x| x == "auto") });
         }
     }
     links
@@ -104,17 +120,49 @@ pub fn from_browser() -> bool {
 
 /// Tager imod ét link fra udvidelsen, og åbner vinduet, hvis det ikke er åbent.
 pub fn host() {
-    let ok = message(&mut std::io::stdin()).is_some_and(|link| match deliver(&link) {
-        Ok(true) => true,
-        Ok(false) => open_window(),
-        Err(_) => false,
+    let auto = automatic();
+    let message = message(&mut std::io::stdin());
+    if let Some(m) = &message {
+        mark_old(m["version"].as_str().map(String::from) != on_disk());
+    }
+    let ok = message.as_ref().and_then(sent).is_some_and(|m| match m {
+        // En video, man bare ser, må ikke åbne programmet.
+        Sent { url, auto: true } => auto && claim().is_none() && deliver(&url, true).is_ok(),
+        Sent { url, auto: false } => match deliver(&url, false) {
+            Ok(true) => true,
+            Ok(false) => open_window(),
+            Err(_) => false,
+        },
     });
-    let answer = format!("{{\"ok\":{ok}}}");
+    let answer = serde_json::json!({"ok": ok, "auto": auto, "extension": on_disk()}).to_string();
     let mut out = std::io::stdout();
     let _ = out.write_all(&(answer.len() as u32).to_le_bytes()).and_then(|_| out.write_all(answer.as_bytes())).and_then(|_| out.flush());
 }
 
-fn message(from: &mut impl Read) -> Option<String> {
+/// Er knappen sat til automatisk i indstillingerne?
+fn automatic() -> bool {
+    let v: Option<serde_json::Value> = fs::read(home().join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    v.is_some_and(|v| v["button_auto"] == true)
+}
+
+/// Udgaven af de filer, der ligger klar. Er den nyere end browserens, henter udvidelsen selv den nye.
+fn on_disk() -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(folder().join("manifest.json")).ok()?).ok()?;
+    v["version"].as_str().map(String::from)
+}
+
+/// Browseren bliver ved med at køre de gamle filer, til udvidelsen bliver genindlæst.
+fn mark_old(old: bool) {
+    let mark = home().join("extension.old");
+    let _ = if old { fs::write(mark, "") } else { fs::remove_file(mark) };
+}
+
+/// Kører browseren en gammel udgave af udvidelsen?
+pub fn is_old() -> bool {
+    is_set_up() && home().join("extension.old").is_file()
+}
+
+fn message(from: &mut impl Read) -> Option<serde_json::Value> {
     let mut len = [0; 4];
     from.read_exact(&mut len).ok()?;
     let len = u32::from_le_bytes(len) as usize;
@@ -123,8 +171,12 @@ fn message(from: &mut impl Read) -> Option<String> {
     }
     let mut data = vec![0; len];
     from.read_exact(&mut data).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&data).ok()?;
-    v["url"].as_str().map(str::trim).filter(|u| is_link(u)).map(String::from)
+    serde_json::from_slice(&data).ok()
+}
+
+fn sent(v: &serde_json::Value) -> Option<Sent> {
+    let url = v["url"].as_str().map(str::trim).filter(|u| is_link(u))?.to_string();
+    Some(Sent { url, auto: v["auto"] == true })
 }
 
 fn open_window() -> bool {
@@ -180,6 +232,7 @@ pub fn remove() {
     for b in BROWSERS {
         reg(&["delete", &format!(r"{b}\{HOST}"), "/f"]);
     }
+    mark_old(false);
     let folder = folder();
     let _ = fs::remove_file(host_file());
     let _ = fs::remove_dir_all(folder);
@@ -188,6 +241,10 @@ pub fn remove() {
 /// Exe-filen kan være flyttet eller opdateret, siden knappen blev sat op.
 pub fn refresh() {
     if is_set_up() {
+        // De første udgaver kan ikke selv hente de nye filer.
+        if on_disk().is_some_and(|v| ["1.0", "1.1", "1.2"].contains(&v.as_str())) {
+            mark_old(true);
+        }
         let _ = write_files(&own_exe());
     }
 }
@@ -199,8 +256,9 @@ mod tests {
     #[test]
     fn kun_links_kommer_igennem() {
         let pack = |t: &str| [(t.len() as u32).to_le_bytes().to_vec(), t.as_bytes().to_vec()].concat();
-        let read = |t: &str| message(&mut pack(t).as_slice());
-        assert_eq!(read(r#"{"url":" https://a.example/æ?x=1 "}"#).as_deref(), Some("https://a.example/æ?x=1"));
+        let read = |t: &str| message(&mut pack(t).as_slice()).as_ref().and_then(sent);
+        assert_eq!(read(r#"{"url":" https://a.example/æ?x=1 "}"#), Some(Sent { url: "https://a.example/æ?x=1".into(), auto: false }));
+        assert!(read(r#"{"url":"https://a.example/1","auto":true}"#).unwrap().auto);
         for bad in [r#"{"url":"file:///C:/x"}"#, r#"{"url":"--exec calc"}"#, r#"{"url":7}"#, "x", ""] {
             assert_eq!(read(bad), None, "{bad}");
         }
@@ -210,13 +268,31 @@ mod tests {
     #[test]
     #[ignore]
     fn net_links_gaar_til_det_aabne_vindue() {
-        assert!(!deliver("https://a.example/1").unwrap(), "intet vindue er åbent");
+        assert!(!deliver("https://a.example/1", false).unwrap(), "intet vindue er åbent");
         let window = claim().unwrap();
-        assert!(deliver("https://a.example/2").unwrap() && deliver("ikke et link").unwrap());
-        assert_eq!(collect(), ["https://a.example/1", "https://a.example/2"]);
-        assert!(collect().is_empty());
+        assert!(deliver("https://a.example/2", true).unwrap() && deliver("ikke et link", false).unwrap());
+        assert!(waiting());
+        assert_eq!(collect(), [("https://a.example/1", false), ("https://a.example/2", true)].map(|(u, auto)| Sent { url: u.into(), auto }));
+        assert!(collect().is_empty() && !waiting());
         drop(window);
         assert!(claim().is_some());
+    }
+
+    #[test]
+    #[ignore]
+    fn net_gammel_udvidelse_bliver_opdaget() {
+        fs::create_dir_all(home()).unwrap();
+        write_files(Path::new("x.exe")).unwrap();
+        let _ = fs::remove_file(home().join("extension.old"));
+        refresh();
+        assert!(!is_old() && on_disk().is_some(), "den er allerede ny");
+        fs::write(folder().join("manifest.json"), r#"{"version":"1.1"}"#).unwrap();
+        refresh();
+        assert!(is_old() && on_disk().as_deref() != Some("1.1"));
+        mark_old(false);
+        assert!(!is_old());
+        let _ = fs::remove_file(host_file());
+        let _ = fs::remove_dir_all(folder());
     }
 
     #[test]

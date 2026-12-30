@@ -396,6 +396,16 @@ pub fn lookup(url: &str, stop: &Stop, watch: &Watch) -> Result<Option<Lookup>, S
     }
 }
 
+/// Et hurtigt opslag af en side, hvor brugeren så en video. Uden den skjulte browser: der må ikke
+/// ske noget tungt i baggrunden, som ingen har bedt om.
+pub fn glance(url: &str, stop: &Stop) -> Result<Option<Lookup>, String> {
+    match ask(url, None, stop, None)?.map(unique) {
+        // Så er det en hel kanal eller en forside, og ikke den video, der blev set.
+        Some(l) if l.videos.len() > 10 => Err(NOTHING.into()),
+        l => Ok(l),
+    }
+}
+
 pub const NOTHING: &str = "No video was found on that page.";
 
 /// Åbner siden i browseren og slår det op, som den afspiller. `show`: i et synligt vindue.

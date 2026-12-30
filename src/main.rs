@@ -244,6 +244,8 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
     r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+const OLD_BUTTON: &str = "Your browser still runs an old version of the VideoHunter extension, so videos don’t show up by themselves. Open chrome://extensions in the browser and press the round reload arrow on VideoHunter. You only have to do this once.";
+
 /// En række valg, hvor ét er slået til. Giver nøglen på det, der blev trykket på.
 fn choose(ui: &mut egui::Ui, icon: Option<(&str, &str)>, items: impl Iterator<Item = (&'static str, &'static str)>, now: &str) -> Option<&'static str> {
     let mut hit = None;
@@ -375,6 +377,8 @@ struct Settings {
     subs: String,
     history: bool,
     auto_update: bool,
+    /// Tag imod de videoer, man ser i browseren, uden at trykke på knappen.
+    button_auto: bool,
     /// Skru op for lave videoer.
     louder: bool,
     /// Lyd i preview.
@@ -395,12 +399,13 @@ impl Settings {
             subs: v["subtitles"].as_str().unwrap_or("off").into(),
             history: v["history"].as_bool().unwrap_or(true),
             auto_update: v["auto_update"].as_bool().unwrap_or(true),
+            button_auto: v["button_auto"].as_bool().unwrap_or(false),
             louder: v["louder"].as_bool().unwrap_or(true),
             sound: v["preview_sound"].as_bool().unwrap_or(false),
         }
     }
     fn save(&self) {
-        let v = serde_json::json!({"folder": self.folder, "quality": self.quality, "auto_paste": self.auto_paste, "subtitles": self.subs, "history": self.history, "auto_update": self.auto_update, "louder": self.louder, "preview_sound": self.sound});
+        let v = serde_json::json!({"folder": self.folder, "quality": self.quality, "auto_paste": self.auto_paste, "subtitles": self.subs, "history": self.history, "auto_update": self.auto_update, "button_auto": self.button_auto, "louder": self.louder, "preview_sound": self.sound});
         let file = Self::file();
         let _ = std::fs::create_dir_all(file.parent().unwrap());
         let _ = std::fs::write(file, format!("{v:#}"));
@@ -474,6 +479,8 @@ struct Choice {
     /// Den rigtige længde, når siden kun giver en smagsprøve.
     short: Arc<Mutex<Option<f64>>>,
     pic: Pic,
+    /// Kommet af sig selv, fordi den blev set i browseren.
+    auto: bool,
     /// Hentningen, når der er trykket hent.
     job: Option<Arc<Mutex<Progress>>>,
 }
@@ -763,6 +770,8 @@ struct Search {
     /// (link, forklaring) for dem, der ikke gav noget.
     failed: Vec<(String, String)>,
     watch: Arc<Watch>,
+    /// Det, der findes, skal øverst i listen.
+    front: bool,
     begun: Instant,
     /// Foregår i et browservindue, hvor brugeren selv trykker play.
     shown: bool,
@@ -781,7 +790,11 @@ struct App {
     /// Det sidste link, der er søgt på.
     looked: String,
     /// Links fra browserknappen, der venter på at blive søgt på.
-    incoming: Arc<Mutex<Vec<String>>>,
+    incoming: Arc<Mutex<Vec<link::Sent>>>,
+    /// Browseren kører en gammel udgave af udvidelsen.
+    old_button: Arc<AtomicBool>,
+    /// Opslaget af de videoer, der bliver set i browseren. Går i baggrunden, så man kan søge imens.
+    auto: Option<Search>,
     history: History,
     update: Arc<Mutex<Update>>,
     renew: Arc<Mutex<Renew>>,
@@ -818,6 +831,9 @@ impl App {
             app.last_clip = clipboard_links(true).unwrap_or_default();
             app.url = link;
             app.find(&cc.egui_ctx, false);
+        } else if link::waiting() {
+            // Åbnet af browserknappen: så er det dens link, der gælder, og ikke et gammelt, der er kopieret.
+            app.last_clip = clipboard_links(true).unwrap_or_default();
         }
         // Ryd op efter sidste opdatering, og se, om der er kommet en ny.
         let (state, ctx, auto) = (app.renew.clone(), cc.egui_ctx.clone(), app.settings.auto_update && !renew::is_dev_build());
@@ -837,7 +853,7 @@ impl App {
             }
         });
         // Links fra browserknappen. Er to vinduer åbne, tager det første imod dem.
-        let (incoming, ctx) = (app.incoming.clone(), cc.egui_ctx.clone());
+        let (incoming, old, ctx) = (app.incoming.clone(), app.old_button.clone(), cc.egui_ctx.clone());
         thread::spawn(move || {
             link::refresh();
             let _mine = loop {
@@ -847,11 +863,18 @@ impl App {
                 }
             };
             loop {
+                if old.swap(link::is_old(), Ordering::Relaxed) != old.load(Ordering::Relaxed) {
+                    ctx.request_repaint();
+                }
                 let links = link::collect();
                 if !links.is_empty() {
+                    // Det, der kommer af sig selv, må ikke forstyrre.
+                    let pressed = links.iter().any(|l| !l.auto);
                     incoming.lock().unwrap().extend(links);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if pressed {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     ctx.request_repaint();
                 }
                 thread::sleep(Duration::from_millis(400));
@@ -889,6 +912,8 @@ impl App {
             search: None,
             looked: String::new(),
             incoming: Arc::default(),
+            old_button: Arc::default(),
+            auto: None,
             history,
             update: Arc::new(Mutex::new(Update::Idle)),
             renew: Arc::new(Mutex::new(Renew::Idle)),
@@ -908,7 +933,12 @@ impl App {
     }
 
     fn paste(&mut self, by_button: bool) {
-        match clipboard_links(!by_button) {
+        self.pasted(clipboard_links(!by_button), by_button);
+    }
+
+    /// Linket bliver kun sat ind i feltet. Der søges først, når brugeren trykker på knappen.
+    fn pasted(&mut self, links: Option<String>, by_button: bool) {
+        match links {
             Some(link) if by_button || link != self.last_clip => {
                 self.last_clip = link.clone();
                 self.url = link;
@@ -939,12 +969,18 @@ impl App {
         self.message = None;
         self.filter.clear();
         self.looked = if links.len() == 1 { links[0].clone() } else { String::new() };
-        let s = Search { links: links.len(), at: Arc::default(), failed: vec![], watch: Arc::default(), begun: Instant::now(), shown, stop: Stop::default(), answers: Arc::default() };
+        self.search = Some(Self::start(ctx, links, shown, |url, shown, stop, watch| {
+            if shown { engine::browse(url, stop, watch, true) } else { engine::lookup(url, stop, watch) }
+        }));
+    }
+
+    fn start(ctx: &egui::Context, links: Vec<String>, shown: bool, look: fn(&str, bool, &Stop, &Watch) -> Result<Option<Lookup>, String>) -> Search {
+        let s = Search { links: links.len(), at: Arc::default(), failed: vec![], watch: Arc::default(), begun: Instant::now(), shown, front: false, stop: Stop::default(), answers: Arc::default() };
         let (stop, answers, watch, at, ctx) = (s.stop.clone(), s.answers.clone(), s.watch.clone(), s.at.clone(), ctx.clone());
         thread::spawn(move || {
             for (i, url) in links.into_iter().enumerate() {
                 at.store(i, Ordering::Relaxed);
-                let r = if shown { engine::browse(&url, &stop, &watch, true) } else { engine::lookup(&url, &stop, &watch) };
+                let r = look(&url, shown, &stop, &watch);
                 answers.lock().unwrap().replies.push((url, r));
                 ctx.request_repaint();
                 if stop.stopped() {
@@ -954,17 +990,19 @@ impl App {
             answers.lock().unwrap().done = true;
             ctx.request_repaint();
         });
-        self.search = Some(s);
+        s
     }
 
     /// Viser svarene, efterhånden som de kommer. Der hentes intet, før brugeren vælger.
     fn found(&mut self, ctx: &egui::Context) {
+        self.seen(ctx);
         if self.search.is_none() {
-            let links = std::mem::take(&mut *self.incoming.lock().unwrap());
+            let links = self.arrived(false);
             if !links.is_empty() {
                 self.page = Page::Fetch;
                 self.url = links.join(" ");
                 self.search_for(ctx, links, false);
+                self.search.as_mut().unwrap().front = true;
             }
         }
         let Some(s) = &mut self.search else { return };
@@ -972,6 +1010,7 @@ impl App {
             let mut a = s.answers.lock().unwrap();
             (std::mem::take(&mut a.replies), a.done)
         };
+        let front = s.front;
         let mut fresh = Vec::new();
         for (page, r) in replies {
             match r {
@@ -994,22 +1033,94 @@ impl App {
             };
         }
         for (page, l) in fresh {
-            self.add(page, l);
+            self.put(page, l, front, false);
         }
     }
 
-    fn add(&mut self, page: String, l: Lookup) {
+    /// De links, der er kommet fra browseren, hver kun én gang.
+    fn arrived(&self, auto: bool) -> Vec<String> {
+        let mut all = self.incoming.lock().unwrap();
+        let (mine, rest) = std::mem::take(&mut *all).into_iter().partition(|l| l.auto == auto);
+        *all = rest;
+        let mine: Vec<link::Sent> = mine;
+        engine::links_in(&mine.into_iter().map(|l| l.url).collect::<Vec<_>>().join(" "))
+    }
+
+    /// Lægger de videoer, der bliver set i browseren, øverst i listen, uden at røre ved resten.
+    fn seen(&mut self, ctx: &egui::Context) {
+        if let Some(s) = &self.auto {
+            let (replies, done) = {
+                let mut a = s.answers.lock().unwrap();
+                (std::mem::take(&mut a.replies), a.done)
+            };
+            if done {
+                self.auto = None;
+            }
+            for (page, r) in replies {
+                // Kan den ikke findes, siges der ikke noget: man har jo ikke bedt om den.
+                if let Ok(Some(l)) = r {
+                    self.put(page, l, true, true);
+                }
+            }
+        }
+        if self.auto.is_some() || self.incoming.lock().unwrap().iter().all(|l| !l.auto) {
+            return;
+        }
+        let mut links = self.arrived(true);
+        if !self.settings.button_auto || !self.have.0 {
+            return;
+        }
+        // Er den der allerede, rykker den bare op.
+        links.retain(|l| {
+            let known = self.choices.iter().any(|c| &c.page == l);
+            if known {
+                self.arrange(|all| all.sort_by_key(|c| &c.page != l));
+            }
+            !known
+        });
+        links.drain(..links.len().saturating_sub(20));
+        if !links.is_empty() {
+            self.auto = Some(Self::start(ctx, links, false, |url, _, stop, _| engine::glance(url, stop)));
+        }
+    }
+
+    /// Flytter om på listen. Den video, der vises i preview, bliver ved med at være den samme.
+    fn arrange(&mut self, change: impl FnOnce(&mut Vec<Choice>)) {
+        let open = self.preview.as_ref().map(|p| self.choices[p.at].found.target.clone());
+        change(&mut self.choices);
+        if let (Some(p), Some(t)) = (&mut self.preview, open) {
+            p.at = self.choices.iter().position(|c| c.found.target == t).unwrap_or(usize::MAX);
+        }
+    }
+
+    /// `front`: øverst i listen. `auto`: ingen har bedt om den, så den er ikke valgt på forhånd.
+    fn put(&mut self, page: String, l: Lookup, front: bool, auto: bool) {
         // Er der kun én på siden, er den valgt på forhånd; ellers vælger man selv.
-        let only = l.videos.len() == 1;
-        self.duplicates += l.duplicates;
+        let only = l.videos.len() == 1 && !auto;
+        if !auto {
+            self.duplicates += l.duplicates;
+        }
+        let mut fresh = Vec::new();
         for found in l.videos {
-            if self.choices.iter().any(|c| c.found.target == found.target) {
+            if self.choices.iter().chain(&fresh).any(|c| c.found.target == found.target) {
                 continue;
             }
             let (thumb, short) = (Thumb::default(), Arc::default());
             let pic = Pic { found: found.clone(), page: page.clone(), data: thumb.data.clone(), short: Arc::clone(&short), begun: Arc::default() };
-            self.choices.push(Choice { found, page: page.clone(), on: only, thumb, short, pic, job: None });
+            fresh.push(Choice { found, page: page.clone(), on: only, thumb, short, pic, auto, job: None });
         }
+        self.arrange(|all| {
+            if front {
+                all.splice(0..0, fresh);
+            } else {
+                all.extend(fresh);
+            }
+            // Listen skal ikke vokse hele dagen: de ældste, som ingen har rørt, går ud.
+            while auto && all.len() > 200 {
+                let Some(i) = all.iter().rposition(|c| c.auto && !c.on && c.job.is_none()) else { break };
+                all.remove(i);
+            }
+        });
     }
 
     /// De videoer i listen, hvis titel har alle ordene fra søgefeltet.
@@ -1233,7 +1344,24 @@ impl App {
                 }
             }
         });
-        ui.add_space(18.0);
+        if self.settings.button_auto && self.button_ready {
+            let old = self.old_button.load(Ordering::Relaxed);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(18.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                if self.auto.is_some() {
+                    egui::Spinner::new().size(14.0).color(ACCENT).paint_at(ui, rect);
+                } else {
+                    ui.painter().circle_filled(rect.center(), 4.0, if old { WARN } else { GOOD });
+                }
+                let text = if old { OLD_BUTTON } else if self.auto.is_some() { "Adding a video you watched in the browser…" } else { "Automatic: the videos you watch in the browser show up here, newest first." };
+                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(if old { WARN } else { DIM })).wrap());
+            });
+            ui.add_space(8.0);
+        } else {
+            ui.add_space(18.0);
+        }
         let mut wanted = VecDeque::new();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if !self.choices.is_empty() {
@@ -1801,7 +1929,7 @@ impl App {
 impl App {
     /// Søger eller henter: så skal programmerne ikke skiftes ud imens.
     fn working(&self) -> bool {
-        self.search.is_some() || self.jobs.iter().any(Job::active)
+        self.search.is_some() || self.auto.is_some() || self.jobs.iter().any(Job::active)
     }
 
     /// Åbner den nye udgave, og lukker denne.
@@ -1861,7 +1989,7 @@ impl App {
     fn button_card(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
             ui.label(RichText::new("Browser button").font(semi(16.0)));
-            ui.label(RichText::new("Adds a button to Chrome and Edge that sends the page you are on to VideoHunter.").size(13.0).color(DIM));
+            ui.label(RichText::new("Adds a button to Chrome, Edge, Helium and similar browsers that sends videos to VideoHunter.").size(13.0).color(DIM));
             ui.add_space(4.0);
             if !self.button_ready {
                 if ui.add(plain_button("Set up", 36.0)).clicked() {
@@ -1869,6 +1997,21 @@ impl App {
                     self.button_ready = link::is_set_up();
                 }
             } else {
+                let now = if self.settings.button_auto { "auto" } else { "manual" };
+                if let Some(key) = choose(ui, None, [("manual", "Manual"), ("auto", "Automatic")].into_iter(), now) {
+                    self.settings.button_auto = key == "auto";
+                    self.settings.save();
+                }
+                let text = if self.settings.button_auto {
+                    "Every video you watch for a few seconds is added to the list, newest first, while VideoHunter is open. Nothing is downloaded until you choose it."
+                } else {
+                    "Nothing is sent until you press the button on a page. Then VideoHunter looks for the videos right away."
+                };
+                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(DIM)).wrap());
+                if self.old_button.load(Ordering::Relaxed) {
+                    ui.add(egui::Label::new(RichText::new(OLD_BUTTON).size(13.0).color(WARN)).wrap());
+                }
+                ui.add_space(6.0);
                 for (n, text) in [
                     "Open the extensions page in your browser: chrome://extensions or edge://extensions",
                     "Turn on \"Developer mode\" on that page.",
@@ -1961,7 +2104,7 @@ impl eframe::App for App {
         if let Some(p) = &self.preview {
             p.stop.stop();
         }
-        if let Some(s) = &self.search {
+        for s in self.search.iter().chain(&self.auto) {
             s.stop.stop();
         }
     }
@@ -2005,7 +2148,7 @@ fn main() -> eframe::Result {
     // Er der allerede et vindue, så giv det linket i stedet for at åbne et til.
     if let Some(url) = std::env::args().nth(1).filter(|a| engine::is_link(a))
         && link::claim().is_none()
-        && link::deliver(&url).is_ok()
+        && link::deliver(&url, false).is_ok()
     {
         return Ok(());
     }
@@ -2091,6 +2234,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::make(&ctx);
         app.settings.auto_paste = false;
+        app.settings.button_auto = false;
         app.settings.history = true;
         app.settings.sound = false;
         app.settings.quality = "1080".into();
@@ -2217,6 +2361,76 @@ mod tests {
         assert!(h.app.choices.is_empty() && h.app.jobs.len() == 3);
     }
 
+    #[test]
+    #[ignore]
+    fn net_vindue_soeger_selv() {
+        let mut h = hand("en.html");
+        let base = std::env::var("VH_TEST").unwrap();
+        // Et kopieret link bliver kun sat ind, både af sig selv og med knappen.
+        h.app.pasted(Some(format!("{base}/album.html")), false);
+        assert!(h.app.search.is_none() && h.app.url.ends_with("album.html"));
+        h.app.pasted(Some(format!("{base}/en.html")), true);
+        h.frame(vec![]);
+        assert!(h.app.search.is_none() && h.app.url.ends_with("en.html"));
+        h.press("Find videos");
+        h.until("listen", |a| a.search.is_none() && a.choices.len() == 1);
+        assert!(h.app.jobs.is_empty(), "intet hentes af sig selv");
+        // Browserknappen søger altid og lægger til; det samme link to gange tæller én gang.
+        let sent = |p: &str, auto: bool| link::Sent { url: format!("{base}/{p}"), auto };
+        h.app.incoming.lock().unwrap().extend([sent("album.html", false), sent("album.html", false)]);
+        h.frame(vec![]);
+        assert_eq!(h.app.search.as_ref().map(|s| s.links), Some(1));
+        h.until("begge", |a| a.search.is_none() && a.choices.len() == 3);
+        assert!(h.app.choices[2].page.ends_with("en.html"), "det nyeste skal ligge øverst");
+    }
+
+    #[test]
+    #[ignore]
+    fn net_vindue_videoer_man_ser() {
+        let mut h = hand("en.html");
+        let base = std::env::var("VH_TEST").unwrap();
+        let see = |h: &mut Hand, p: &str| {
+            h.app.incoming.lock().unwrap().push(link::Sent { url: format!("{base}/{p}"), auto: true });
+            h.frame(vec![]);
+        };
+        see(&mut h, "en.html");
+        assert!(h.app.auto.is_none() && h.app.incoming.lock().unwrap().is_empty(), "manuel: der sker intet");
+        h.app.settings.button_auto = true;
+        h.app.url = "https://a.example/halvt skrevet".into();
+        see(&mut h, "en.html");
+        assert!(h.app.auto.is_some() && h.app.search.is_none(), "man skal kunne søge imens");
+        h.until("den første", |a| a.auto.is_none() && a.choices.len() == 1);
+        assert!(!h.app.choices[0].on && h.app.jobs.is_empty() && h.app.message.is_none());
+        assert_eq!(h.app.url, "https://a.example/halvt skrevet");
+        // Den nyeste lægger sig øverst, og preview bliver på den samme video.
+        h.app.preview = Some(Preview::new(&h.ctx, 0, &h.app.choices[0].found, false));
+        see(&mut h, "album.html");
+        h.until("de næste", |a| a.auto.is_none() && a.choices.len() == 3);
+        assert_eq!(h.app.preview.as_ref().unwrap().at, 2);
+        assert!(h.app.choices[0].page.ends_with("album.html"));
+        // Set igen: den rykker op uden et nyt opslag.
+        see(&mut h, "en.html");
+        assert!(h.app.auto.is_none() && h.app.choices[0].page.ends_with("en.html"));
+        assert_eq!((h.app.preview.as_ref().unwrap().at, h.app.choices.len()), (0, 3));
+        h.app.preview.take().unwrap().halt();
+        // En side uden video siger ingenting.
+        see(&mut h, "tom.html");
+        h.until("ingenting", |a| a.auto.is_none());
+        assert!(h.app.message.is_none() && h.app.choices.len() == 3);
+        // Et link fra knappen søges der stadig på.
+        h.app.incoming.lock().unwrap().push(link::Sent { url: format!("{base}/ti.html"), auto: false });
+        h.frame(vec![]);
+        h.until("ti mere", |a| a.search.is_none() && a.choices.len() == 13);
+        // Listen vokser ikke uden ende, og det, man har valgt, bliver.
+        h.app.choices[12].on = true; // den ældste
+        for n in 0..210 {
+            let found = Found { title: format!("nr. {n}"), duration: None, height: None, thumb: None, stream: None, target: Target::new(format!("https://a.example/{n}"), None) };
+            h.app.put(format!("https://a.example/{n}"), Lookup { videos: vec![found], duplicates: 0 }, true, true);
+        }
+        assert_eq!((h.app.choices.len(), h.app.choices[0].found.title.as_str()), (200, "nr. 209"));
+        assert!(h.app.choices.iter().any(|c| c.on));
+    }
+
     /// En lang liste, som fra en kanal. Der er ingen billeder at hente.
     fn long(h: &mut Hand, count: usize) {
         let videos = (0..count).map(|i| Found {
@@ -2224,7 +2438,7 @@ mod tests {
             duration: Some(60.0), height: None, thumb: None, stream: None,
             target: Target::new(&format!("https://a.example/{i}"), None),
         }).collect();
-        h.app.add("https://a.example".into(), Lookup { videos, duplicates: 0 });
+        h.app.put("https://a.example".into(), Lookup { videos, duplicates: 0 }, false, false);
         h.frame(vec![]);
     }
 
@@ -2350,7 +2564,7 @@ mod tests {
         let url = std::env::var("VH_TEST").unwrap() + "/a.mp4";
         let mut l = engine::lookup(&url, &Stop::default(), &Watch::default()).unwrap().unwrap();
         l.videos[0].duration = Some(2509.0); // siden påstår 41:49
-        h.app.add(url, l);
+        h.app.put(url, l, false, false);
         h.until("den rigtige længde", |a| a.choices[0].short.lock().unwrap().is_some());
         assert!(h.texts.iter().any(|t| t.0.starts_with("Preview only  ·  0:08")) && !h.texts.iter().any(|t| t.0.contains("41:49")), "{:?}", h.texts);
     }
@@ -2390,7 +2604,7 @@ mod tests {
         h.until("klippet", |a| matches!(a.jobs[0].state(), State::Done { .. }));
 
         // Et link fra browserknappen lægges til listen.
-        h.app.incoming.lock().unwrap().push(format!("{base}/album.html"));
+        h.app.incoming.lock().unwrap().push(link::Sent { url: format!("{base}/album.html"), auto: false });
         h.until("browserens link", |a| a.search.is_none() && a.choices.len() == 13);
 
         h.press("History");
