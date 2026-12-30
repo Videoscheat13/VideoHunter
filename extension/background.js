@@ -1,6 +1,6 @@
-// Sends a link to Videohenter on this computer. Nothing is sent anywhere else.
+// Sends a link to VideoHunter on this computer. Nothing is sent anywhere else.
 const HOST = 'com.videohenter.app';
-const TITLE = 'Find videos with Videohenter';
+const TITLE = 'Find videos with VideoHunter';
 
 function show(tabId, text, color, title) {
   if (tabId === undefined || tabId < 0) return;
@@ -11,7 +11,7 @@ function show(tabId, text, color, title) {
 
 async function send(url, tabId) {
   if (!/^https?:\/\//i.test(url || '')) {
-    show(tabId, '!', '#ffb84d', 'Videohenter only works on web pages.');
+    show(tabId, '!', '#ffb84d', 'VideoHunter only works on web pages.');
     return false;
   }
   try {
@@ -21,7 +21,7 @@ async function send(url, tabId) {
     setTimeout(() => chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {}), 2500);
     return true;
   } catch {
-    show(tabId, '!', '#ff6363', 'Videohenter was not found. Open it, go to Settings, and press "Set up" under Browser button.');
+    show(tabId, '!', '#ff6363', 'VideoHunter was not found. Open it, go to Settings, and press "Set up" under Browser button.');
     return false;
   }
 }
@@ -30,7 +30,7 @@ chrome.action.onClicked.addListener((tab) => send(tab.url, tab.id));
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({ id: 'link', title: 'Find videos on this link with Videohenter', contexts: ['link'] });
+    chrome.contextMenus.create({ id: 'link', title: 'Find videos on this link with VideoHunter', contexts: ['link'] });
     chrome.contextMenus.create({ id: 'page', title: TITLE, contexts: ['page', 'video'] });
   });
 });

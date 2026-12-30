@@ -757,7 +757,7 @@ pub fn download_args(target: &Target, folder: &Path, want: &Want) -> Vec<String>
     a.push(folder.display().to_string());
     // Halve filer ligger i en midlertidig mappe, så der kun dukker færdige videoer op.
     a.push("-P".into());
-    a.push(format!("temp:{}", std::env::temp_dir().join("Videohenter").display()));
+    a.push(format!("temp:{}", std::env::temp_dir().join("VideoHunter").display()));
     a.push("-o".into());
     // Et kendt navn sættes direkte ind; "%" skal så stå dobbelt.
     let name = target.via.as_ref().and_then(|v| v.name.as_ref()).map(|n| n.replace('%', "%%"));
@@ -898,7 +898,7 @@ const ERRORS: [(&str, &str); 16] = [
     ("in your country", "This video isn’t available in your country."),
     ("video unavailable", "This video no longer exists."),
     ("no space left", "There isn’t enough space on the disk."),
-    ("permission denied", "Videohenter isn’t allowed to save in the chosen folder."),
+    ("permission denied", "VideoHunter isn’t allowed to save in the chosen folder."),
     ("getaddrinfo", "No connection. Check the link and your internet."),
     ("connection refused", "The site isn’t responding. Check the link."),
     ("timed out", "The site took too long to answer. Try again."),

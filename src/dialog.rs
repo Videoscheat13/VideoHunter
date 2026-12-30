@@ -1,6 +1,6 @@
 //! Folder pickers that belong to programmets vindue.
 //!
-//! Without an owner, a click on the window puts the box behind it. Videohenter waits for the answer, so
+//! Without an owner, a click on the window puts the box behind it. VideoHunter waits for the answer, so
 //! it then looks frozen: no button works, and nothing shows why. With an owner, Windows keeps the
 //! box in front and doesn't let the window take clicks until it is answered.
 
@@ -16,7 +16,7 @@ struct Owner(RawWindowHandle);
 
 impl HasWindowHandle for Owner {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        // SAFETY: the handle is Videohenter's only window, which lives until the program ends.
+        // SAFETY: the handle is VideoHunter's only window, which lives until the program ends.
         Ok(unsafe { WindowHandle::borrow_raw(self.0) })
     }
 }

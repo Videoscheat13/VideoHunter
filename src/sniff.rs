@@ -337,7 +337,7 @@ pub fn visit(url: &str, stop: &Stop, watch: &Watch, show: bool) -> Result<Option
 }
 
 pub fn temp() -> PathBuf {
-    std::env::temp_dir().join("Videohenter")
+    std::env::temp_dir().join("VideoHunter")
 }
 
 /// Rydder op efter en tidligere gang, hvor programmet blev lukket midt i det hele.

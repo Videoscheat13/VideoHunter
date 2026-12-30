@@ -1,6 +1,6 @@
-﻿# Bygger Videohenter.exe og lægger den i mappen over kildekoden (eller i -Out).
+﻿# Bygger VideoHunter.exe og lægger den i mappen over kildekoden (eller i -Out).
 # Kræver Rust (x86_64-pc-windows-gnu) og MinGW-w64: winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e
-param([string]$Out = (Join-Path (Split-Path $PSScriptRoot) 'Videohenter.exe'), [switch]$Test, [switch]$Offline)
+param([string]$Out = (Join-Path (Split-Path $PSScriptRoot) 'VideoHunter.exe'), [switch]$Test, [switch]$Offline)
 $ErrorActionPreference = 'Stop'
 $mingw = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter 'BrechtSanders.WinLibs*' -ErrorAction SilentlyContinue |
     ForEach-Object { Join-Path $_.FullName 'mingw64\bin' } | Where-Object { Test-Path (Join-Path $_ 'dlltool.exe') } | Select-Object -First 1
@@ -22,7 +22,7 @@ if (-not $Test) {
     $old = [IO.Path]::ChangeExtension($Out, '.gammel.exe')
     Remove-Item $old -Force -ErrorAction SilentlyContinue
     if ((Test-Path $Out) -and -not (Test-Path $old)) { Move-Item $Out $old }
-    Copy-Item (Join-Path $target 'release\videohenter.exe') $Out -Force
+    Copy-Item (Join-Path $target 'release\videohunter.exe') $Out -Force
     Remove-Item $old -Force -ErrorAction SilentlyContinue
     Write-Host "Bygget: $Out"
 }

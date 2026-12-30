@@ -1,7 +1,7 @@
 //! Knappen i Chrome og Edge, og links, der kommer udefra, til det vindue, der allerede er åbent.
 //!
-//! Udvidelsen taler kun med Videohenter gennem browserens "native messaging": browseren starter
-//! Videohenter.exe, som får ét link, lægger det i en mappe og lukker igen. Der åbnes ingen port, og
+//! Udvidelsen taler kun med VideoHunter gennem browserens "native messaging": browseren starter
+//! VideoHunter.exe, som får ét link, lægger det i en mappe og lukker igen. Der åbnes ingen port, og
 //! kun vores egen udvidelse har lov. Et link bliver kun søgt på, aldrig hentet af sig selv.
 
 use crate::engine::is_link;
@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
+/// Navnet fra før programmet kom til at hedde VideoHunter. Ingen ser det, og en knap, der allerede
+/// sidder i browseren, spørger efter netop det.
 const HOST: &str = "com.videohenter.app";
 /// Følger af "key" i manifest.json.
 const EXTENSION: &str = "eeddepklbbnfdbchnoeflidjgmpcklgi";
@@ -28,8 +30,33 @@ const FILES: [(&str, &[u8]); 6] = [
 
 /// Hvor programmet gemmer sine egne ting. Tests får deres egen mappe.
 pub fn home() -> PathBuf {
-    let root = if cfg!(test) { std::env::var_os("VH_OUT").map(PathBuf::from).unwrap_or(std::env::temp_dir()).with_extension("data") } else { PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()) };
-    root.join("Videohenter")
+    root().join("VideoHunter")
+}
+
+/// Mappen fra dengang, programmet hed Videohenter.
+fn old_home() -> PathBuf {
+    root().join("Videohenter")
+}
+
+fn root() -> PathBuf {
+    if cfg!(test) { std::env::var_os("VH_OUT").map(PathBuf::from).unwrap_or(std::env::temp_dir()).with_extension("data") } else { PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()) }
+}
+
+/// Tager indstillinger og historik med fra det gamle navn. Er knappen sat op, bliver dens filer
+/// liggende, for browseren husker mappen.
+pub fn move_in() {
+    let (old, new) = (old_home(), home());
+    if !old.is_dir() || fs::create_dir_all(&new).is_err() {
+        return;
+    }
+    for name in ["settings.json", "history.jsonl"] {
+        if !new.join(name).exists() {
+            let _ = fs::rename(old.join(name), new.join(name));
+        }
+    }
+    let _ = fs::remove_file(old.join("open.lock"));
+    let _ = fs::remove_dir(old.join("inbox"));
+    let _ = fs::remove_dir(&old); // kun når den er tom
 }
 
 // ------------------------------------------------------------------ links til det åbne vindue
@@ -108,11 +135,15 @@ fn open_window() -> bool {
 
 // ------------------------------------------------------------------ opsætning
 
+/// Hvor knappens filer ligger: i den gamle mappe, hvis den blev sat op under det gamle navn.
+fn button_home() -> PathBuf {
+    if old_home().join("browser-host.json").is_file() { old_home() } else { home() }
+}
 pub fn folder() -> PathBuf {
-    home().join("browser extension")
+    button_home().join("browser extension")
 }
 fn host_file() -> PathBuf {
-    home().join("browser-host.json")
+    button_home().join("browser-host.json")
 }
 pub fn is_set_up() -> bool {
     host_file().is_file()
@@ -123,7 +154,7 @@ fn write_files(exe: &Path) -> std::io::Result<()> {
     for (name, data) in FILES {
         fs::write(folder().join(name), data)?;
     }
-    let v = serde_json::json!({"name": HOST, "description": "Videohenter", "path": exe, "type": "stdio", "allowed_origins": [format!("chrome-extension://{EXTENSION}/")]});
+    let v = serde_json::json!({"name": HOST, "description": "VideoHunter", "path": exe, "type": "stdio", "allowed_origins": [format!("chrome-extension://{EXTENSION}/")]});
     fs::write(host_file(), format!("{v:#}"))
 }
 
@@ -132,7 +163,7 @@ fn reg(args: &[&str]) -> bool {
     Command::new("reg").args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// Skriver udvidelsens filer og fortæller Chrome og Edge, hvor Videohenter ligger.
+/// Skriver udvidelsens filer og fortæller Chrome og Edge, hvor VideoHunter ligger.
 pub fn set_up() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     write_files(&exe).map_err(|e| format!("The files could not be written: {e}"))?;
@@ -149,8 +180,9 @@ pub fn remove() {
     for b in BROWSERS {
         reg(&["delete", &format!(r"{b}\{HOST}"), "/f"]);
     }
+    let folder = folder();
     let _ = fs::remove_file(host_file());
-    let _ = fs::remove_dir_all(folder());
+    let _ = fs::remove_dir_all(folder);
 }
 
 /// Exe-filen kan være flyttet eller opdateret, siden knappen blev sat op.
@@ -185,6 +217,33 @@ mod tests {
         assert!(collect().is_empty());
         drop(window);
         assert!(claim().is_some());
+    }
+
+    #[test]
+    #[ignore]
+    fn net_gammelt_navn_flytter_med() {
+        let (old, new) = (old_home(), home());
+        let clean = || [&old, &new].map(|d| fs::remove_dir_all(d).is_ok());
+        let read = |d: &Path, n: &str| fs::read_to_string(d.join(n)).ok();
+        for button in [false, true] {
+            clean();
+            fs::create_dir_all(old.join("inbox")).unwrap();
+            for (name, text) in [("settings.json", "gammel"), ("history.jsonl", "film"), ("open.lock", "")] {
+                fs::write(old.join(name), text).unwrap();
+            }
+            if button {
+                fs::write(old.join("browser-host.json"), "{}").unwrap();
+            }
+            move_in();
+            assert_eq!((read(&new, "settings.json").as_deref(), read(&new, "history.jsonl").as_deref()), (Some("gammel"), Some("film")));
+            assert_eq!((old.exists(), is_set_up()), (button, button));
+            assert!(folder().starts_with(if button { &old } else { &new }));
+        }
+        // Det nye vinder, hvis begge findes, og intet bliver slettet.
+        fs::write(old.join("settings.json"), "ældre").unwrap();
+        move_in();
+        assert_eq!((read(&new, "settings.json").as_deref(), read(&old, "settings.json").as_deref()), (Some("gammel"), Some("ældre")));
+        clean();
     }
 
     #[test]

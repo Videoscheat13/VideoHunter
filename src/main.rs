@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! Videohenter: sæt et link ind fra browseren, og gem videoen på pc'en. Samme stil som Hotwire, bare mørkere.
+//! VideoHunter: sæt et link ind fra browseren, og gem videoen på pc'en. Samme stil som Hotwire, bare mørkere.
 
 mod dialog;
 mod engine;
@@ -609,7 +609,7 @@ impl App {
         dialog::set_owner(cc);
         dark_title_bar(cc);
         let mut app = Self::make(&cc.egui_ctx);
-        // Videohenter.exe "https://..." finder videoen med det samme.
+        // VideoHunter.exe "https://..." finder videoen med det samme.
         if let Some(link) = std::env::args().nth(1).filter(|a| engine::is_link(a)) {
             app.last_clip = clipboard_links(true).unwrap_or_default();
             app.url = link;
@@ -854,7 +854,7 @@ impl App {
         ui.add_space(24.0);
         ui.horizontal(|ui| {
             ui.add(egui::Image::new((self.logo.id(), Vec2::splat(32.0))));
-            ui.label(RichText::new("Videohenter").font(black(19.0)));
+            ui.label(RichText::new("VideoHunter").font(black(19.0)));
         });
         ui.add_space(24.0);
         ui.spacing_mut().item_spacing.y = 4.0;
@@ -951,7 +951,7 @@ impl App {
                     let again = self.looked == self.url.trim() && !self.looked.is_empty() && sniff::browser().is_some();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if again {
-                            open = ui.add(plain_button("Open in browser", 34.0)).on_hover_text("Opens the page in a separate browser window. Log in or start the video there, and Videohenter picks it up.").clicked();
+                            open = ui.add(plain_button("Open in browser", 34.0)).on_hover_text("Opens the page in a separate browser window. Log in or start the video there, and VideoHunter picks it up.").clicked();
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let (text, color) = match &self.message {
@@ -1400,7 +1400,7 @@ impl App {
             ui.add_space(14.0);
             card(ui, |ui| {
                 ui.label(RichText::new("Behavior").font(semi(16.0)));
-                if switch(ui, &mut self.settings.auto_paste, "Paste a copied link automatically when I switch to Videohenter") {
+                if switch(ui, &mut self.settings.auto_paste, "Paste a copied link automatically when I switch to VideoHunter") {
                     self.settings.save();
                 }
                 if switch(ui, &mut self.settings.history, "Keep a history of what I download") {
@@ -1410,7 +1410,7 @@ impl App {
             ui.add_space(14.0);
             card(ui, |ui| {
                 ui.label(RichText::new("Tools").font(semi(16.0)));
-                ui.label(RichText::new("Videohenter uses yt-dlp to download and ffmpeg to join picture and sound.").size(13.0).color(DIM));
+                ui.label(RichText::new("VideoHunter uses yt-dlp to download and ffmpeg to join picture and sound.").size(13.0).color(DIM));
                 ui.add_space(4.0);
                 let v = self.version.lock().unwrap().clone();
                 for (name, have, text) in [("yt-dlp", self.have.0, v.unwrap_or("found".into())), ("ffmpeg", self.have.1, "found".into())] {
@@ -1426,8 +1426,8 @@ impl App {
                     return;
                 }
                 let (why, cmd) = match self.have {
-                    (false, _) => ("Install yt-dlp in PowerShell, then restart Videohenter:", "winget install yt-dlp.yt-dlp"),
-                    _ => ("Install ffmpeg in PowerShell, then restart Videohenter:", "winget install Gyan.FFmpeg"),
+                    (false, _) => ("Install yt-dlp in PowerShell, then restart VideoHunter:", "winget install yt-dlp.yt-dlp"),
+                    _ => ("Install ffmpeg in PowerShell, then restart VideoHunter:", "winget install Gyan.FFmpeg"),
                 };
                 ui.label(RichText::new(why).size(13.0).color(DIM));
                 egui::Frame::NONE.fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(12).inner_margin(Margin { left: 14, right: 5, top: 5, bottom: 5 }).show(ui, |ui| {
@@ -1478,7 +1478,7 @@ impl App {
     fn button_card(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
             ui.label(RichText::new("Browser button").font(semi(16.0)));
-            ui.label(RichText::new("Adds a button to Chrome and Edge that sends the page you are on to Videohenter.").size(13.0).color(DIM));
+            ui.label(RichText::new("Adds a button to Chrome and Edge that sends the page you are on to VideoHunter.").size(13.0).color(DIM));
             ui.add_space(4.0);
             if !self.button_ready {
                 if ui.add(plain_button("Set up", 36.0)).clicked() {
@@ -1490,7 +1490,7 @@ impl App {
                     "Open the extensions page in your browser: chrome://extensions or edge://extensions",
                     "Turn on \"Developer mode\" on that page.",
                     "Press \"Load unpacked\", paste the folder from \"Copy folder path\", and choose it.",
-                    "Pin Videohenter from the puzzle icon, so the button is always there.",
+                    "Pin VideoHunter from the puzzle icon, so the button is always there.",
                 ].iter().enumerate() {
                     ui.add(egui::Label::new(RichText::new(format!("{}.  {text}", n + 1)).size(13.5)).wrap());
                 }
@@ -1502,7 +1502,7 @@ impl App {
                     if ui.add(plain_button("Open folder", 36.0)).clicked() {
                         let _ = Command::new("explorer").arg(link::folder()).spawn();
                     }
-                    if ui.add(plain_button("Remove", 36.0)).on_hover_text("Also remove Videohenter on the browser's extensions page.").clicked() {
+                    if ui.add(plain_button("Remove", 36.0)).on_hover_text("Also remove VideoHunter on the browser's extensions page.").clicked() {
                         link::remove();
                         self.button_ready = link::is_set_up();
                     }
@@ -1613,6 +1613,7 @@ impl App {
 }
 
 fn main() -> eframe::Result {
+    link::move_in();
     if link::from_browser() {
         link::host();
         return Ok(());
@@ -1626,13 +1627,13 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Videohenter")
+            .with_title("VideoHunter")
             .with_inner_size([1040.0, 720.0])
             .with_min_inner_size([900.0, 560.0])
             .with_icon(egui::IconData { rgba: icon::icon_rgba(64), width: 64, height: 64 }),
         ..Default::default()
     };
-    eframe::run_native("Videohenter", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("VideoHunter", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 #[cfg(test)]

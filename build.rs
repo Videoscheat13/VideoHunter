@@ -1,4 +1,4 @@
-// Gives Videohenter.exe its icon and its version (right-click > Properties > Details): writes an
+// Gives VideoHunter.exe its icon and its version (right-click > Properties > Details): writes an
 // .ico and a resource script, compiles them with MinGW's windres and links the result in.
 
 use std::path::Path;
@@ -60,13 +60,13 @@ fn main() {
     }
     let out = std::env::var("OUT_DIR").unwrap();
     let out = Path::new(&out);
-    std::fs::write(out.join("videohenter.ico"), ico(&[16, 20, 24, 32, 40, 48, 64, 256])).unwrap();
+    std::fs::write(out.join("videohunter.ico"), ico(&[16, 20, 24, 32, 40, 48, 64, 256])).unwrap();
 
     let v = |k: &str| std::env::var(k).unwrap();
     let version = v("CARGO_PKG_VERSION");
     let numbers = format!("{},{},{},0", v("CARGO_PKG_VERSION_MAJOR"), v("CARGO_PKG_VERSION_MINOR"), v("CARGO_PKG_VERSION_PATCH"));
     let rc = format!(
-        r#"1 ICON "videohenter.ico"
+        r#"1 ICON "videohunter.ico"
 1 VERSIONINFO
 FILEVERSION {numbers}
 PRODUCTVERSION {numbers}
@@ -78,12 +78,12 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "Videoscheat13"
-      VALUE "FileDescription", "Videohenter"
+      VALUE "FileDescription", "VideoHunter"
       VALUE "FileVersion", "{version}"
-      VALUE "InternalName", "Videohenter"
+      VALUE "InternalName", "VideoHunter"
       VALUE "LegalCopyright", "Copyright (c) 2026 Videoscheat13."
-      VALUE "OriginalFilename", "Videohenter.exe"
-      VALUE "ProductName", "Videohenter"
+      VALUE "OriginalFilename", "VideoHunter.exe"
+      VALUE "ProductName", "VideoHunter"
       VALUE "ProductVersion", "{version}"
     END
   END
@@ -94,12 +94,12 @@ BEGIN
 END
 "#
     );
-    std::fs::write(out.join("videohenter.rc"), rc).unwrap();
+    std::fs::write(out.join("videohunter.rc"), rc).unwrap();
 
-    let obj = out.join("videohenter-res.o");
+    let obj = out.join("videohunter-res.o");
     let status = Command::new("windres")
         .current_dir(out)
-        .args(["--input", "videohenter.rc", "--output-format=coff", "--output"])
+        .args(["--input", "videohunter.rc", "--output-format=coff", "--output"])
         .arg(&obj)
         .status()
         .expect("windres (from MinGW-w64) was not found: put MinGW's bin folder on the PATH, as build.ps1 does");

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Videohenter",
+  "name": "VideoHunter",
   "version": "1.0",
-  "description": "Sends the page you are on to Videohenter, so you can pick the videos you want.",
+  "description": "Sends the page you are on to VideoHunter, so you can pick the videos you want.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwUaIQQiMhoza44l1W+WhI923Cqut7GOpjZm/K0X60nAU5BohZQnBOe5+iHp1yjyeuCkhP43ucfjpPV0u8+NC88HBT9D2FmHqrmZN9NXgJENA/U90yLxeAvE9bhjQjpTIQGhb394lHVXe2dikTVXPPukg8yRvuAmXCRpF6C2kP9uxX9FsU/YtexTyWXyxgkqxlDwVbXs66nZa/cyB4I11rt7u1eUpFjV+UP3IPnouaJQtOM3g4NQsWub/MMLZODvCZ/7mUk8yr2ryQAw64BZ3zo9YVMXrz/yppY8TilBl6QUXibJEqg2m+rZblhT6E+KJhFY22rNfAEjaLPw5UIj72wIDAQAB",
   "icons": {
     "16": "icon16.png",
@@ -11,7 +11,7 @@
     "128": "icon128.png"
   },
   "action": {
-    "default_title": "Find videos with Videohenter",
+    "default_title": "Find videos with VideoHunter",
     "default_icon": {
       "16": "icon16.png",
       "32": "icon32.png",

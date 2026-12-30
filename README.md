@@ -1,17 +1,17 @@
-# Videohenter
+# VideoHunter
 
-Videohenter is a Windows program that finds the videos on a web page and downloads the ones you pick. Paste a link, press **Find videos**, look at the previews, and save what you want.
+VideoHunter is a Windows program that finds the videos on a web page and downloads the ones you pick. Paste a link, press **Find videos**, look at the previews, and save what you want.
 
 ## Get started
 
-1. Install the two tools Videohenter uses:
+1. Install the two tools VideoHunter uses:
 
    ```powershell
    winget install --id yt-dlp.yt-dlp -e
    winget install --id Gyan.FFmpeg -e
    ```
 
-2. Download **Videohenter.exe** from this repository's Releases page and run it. It is one file, and there is nothing to install.
+2. Download **VideoHunter.exe** from this repository's Releases page and run it. It is one file, and there is nothing to install.
 
 The exe isn't code-signed, so Windows may say "Windows protected your PC" the first time. Click **More info**, then **Run anyway**.
 
@@ -25,9 +25,9 @@ The exe isn't code-signed, so Windows may say "Windows protected your PC" the fi
 - **Quality**: Best, 4K, 1440p, 1080p, 720p, 480p, 360p, or sound only as MP3, M4A or WAV.
 - **Subtitles**: Danish, English, both or all, saved inside the video file when the site has them.
 - **History**: a list of what you have downloaded, kept only on your PC.
-- **Browser button**: an extension for Chrome and Edge that sends the page you are on to Videohenter. Set it up under **Settings → Browser button**.
+- **Browser button**: an extension for Chrome and Edge that sends the page you are on to VideoHunter. Set it up under **Settings → Browser button**.
 
-Videohenter doesn't get around payment or copy protection (DRM). If a site only gives out a short preview, the video is marked **Preview only**. Download only what you have the right to.
+VideoHunter doesn't get around payment or copy protection (DRM). If a site only gives out a short preview, the video is marked **Preview only**. Download only what you have the right to.
 
 ## Build it yourself
 
@@ -38,7 +38,7 @@ winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e
 .\build.ps1
 ```
 
-This puts `Videohenter.exe` in the folder above the source code. Use `-Out` to pick another place.
+This puts `VideoHunter.exe` in the folder above the source code. Use `-Out` to pick another place.
 
 ## Tests
 
