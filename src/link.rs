@@ -5,6 +5,7 @@
 //! kun vores egen udvidelse har lov. Et link bliver kun søgt på, aldrig hentet af sig selv.
 
 use crate::engine::is_link;
+use crate::renew::own_exe;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -127,7 +128,7 @@ fn message(from: &mut impl Read) -> Option<String> {
 }
 
 fn open_window() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = own_exe();
     // Browseren lukker ellers det, den har startet, sammen med os.
     const BREAKAWAY: u32 = 0x0100_0000;
     [BREAKAWAY, 0].iter().any(|flags| Command::new(&exe).creation_flags(*flags).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok())
@@ -165,8 +166,7 @@ fn reg(args: &[&str]) -> bool {
 
 /// Skriver udvidelsens filer og fortæller Chrome og Edge, hvor VideoHunter ligger.
 pub fn set_up() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    write_files(&exe).map_err(|e| format!("The files could not be written: {e}"))?;
+    write_files(&own_exe()).map_err(|e| format!("The files could not be written: {e}"))?;
     let file = host_file().display().to_string();
     if BROWSERS.iter().all(|b| reg(&["add", &format!(r"{b}\{HOST}"), "/ve", "/t", "REG_SZ", "/d", &file, "/f"])) {
         Ok(())
@@ -187,8 +187,8 @@ pub fn remove() {
 
 /// Exe-filen kan være flyttet eller opdateret, siden knappen blev sat op.
 pub fn refresh() {
-    if is_set_up() && let Ok(exe) = std::env::current_exe() {
-        let _ = write_files(&exe);
+    if is_set_up() {
+        let _ = write_files(&own_exe());
     }
 }
 

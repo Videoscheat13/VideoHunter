@@ -6,6 +6,7 @@ mod engine;
 mod history;
 mod icon;
 mod link;
+mod renew;
 mod sniff;
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke, Vec2};
@@ -303,6 +304,7 @@ struct Settings {
     auto_paste: bool,
     subs: String,
     history: bool,
+    auto_update: bool,
 }
 
 impl Settings {
@@ -318,10 +320,11 @@ impl Settings {
             auto_paste: v["auto_paste"].as_bool().unwrap_or(true),
             subs: v["subtitles"].as_str().unwrap_or("off").into(),
             history: v["history"].as_bool().unwrap_or(true),
+            auto_update: v["auto_update"].as_bool().unwrap_or(true),
         }
     }
     fn save(&self) {
-        let v = serde_json::json!({"folder": self.folder, "quality": self.quality, "auto_paste": self.auto_paste, "subtitles": self.subs, "history": self.history});
+        let v = serde_json::json!({"folder": self.folder, "quality": self.quality, "auto_paste": self.auto_paste, "subtitles": self.subs, "history": self.history, "auto_update": self.auto_update});
         let file = Self::file();
         let _ = std::fs::create_dir_all(file.parent().unwrap());
         let _ = std::fs::write(file, format!("{v:#}"));
@@ -557,6 +560,60 @@ enum Update {
     Done(Result<String, String>),
 }
 
+const WAIT: &str = "Wait until the downloads are finished.";
+
+/// En besked med en knap til højre, eller en snurretop, mens der arbejdes (ingen knap).
+fn action_row(ui: &mut egui::Ui, button: Option<&str>, on: bool, text: &str, color: Color32) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(38.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            match button {
+                Some(b) => clicked = ui.add_enabled(on, plain_button(b, 36.0)).on_disabled_hover_text(WAIT).clicked(),
+                None => {
+                    ui.add(egui::Spinner::new().size(20.0).color(ACCENT));
+                }
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(color)).wrap());
+            });
+        });
+    });
+    clicked
+}
+
+/// Nye udgaver af VideoHunter selv.
+#[derive(Clone, PartialEq)]
+enum Renew {
+    Idle,
+    Checking,
+    Newest,
+    Loading(String, f32),
+    /// Sat ind, og bruges fra næste start.
+    Ready(String),
+    Failed(String),
+}
+
+/// Leder efter en ny udgave og sætter den ind. Kører ved siden af vinduet.
+fn renew_self(state: &Mutex<Renew>, ctx: &egui::Context) {
+    let show = |r: Renew| {
+        *state.lock().unwrap() = r;
+        ctx.request_repaint();
+    };
+    let end = match renew::check() {
+        Ok(None) => Renew::Newest,
+        Ok(Some(n)) => {
+            show(Renew::Loading(n.version.clone(), 0.0));
+            match renew::install(&n, &renew::own_exe(), |p| show(Renew::Loading(n.version.clone(), p))) {
+                Ok(()) => Renew::Ready(n.version),
+                Err(e) => Renew::Failed(e),
+            }
+        }
+        Err(e) => Renew::Failed(e),
+    };
+    show(end);
+}
+
 struct Search {
     links: usize,
     /// Det link, der søges på lige nu.
@@ -584,6 +641,7 @@ struct App {
     incoming: Arc<Mutex<Vec<String>>>,
     history: History,
     update: Arc<Mutex<Update>>,
+    renew: Arc<Mutex<Renew>>,
     button_ready: bool,
     button_error: Option<String>,
     /// De videoer på siden, der kan vælges imellem.
@@ -615,6 +673,23 @@ impl App {
             app.url = link;
             app.find(&cc.egui_ctx, false);
         }
+        // Ryd op efter sidste opdatering, og se, om der er kommet en ny.
+        let (state, ctx, auto) = (app.renew.clone(), cc.egui_ctx.clone(), app.settings.auto_update && !renew::is_dev_build());
+        if auto {
+            *state.lock().unwrap() = Renew::Checking;
+        }
+        thread::spawn(move || {
+            // Den gamle udgave kan være et øjeblik om at lukke.
+            for _ in 0..3 {
+                if renew::tidy(&renew::own_exe()) {
+                    break;
+                }
+                thread::sleep(Duration::from_secs(2));
+            }
+            if auto {
+                renew_self(&state, &ctx);
+            }
+        });
         // Links fra browserknappen. Er to vinduer åbne, tager det første imod dem.
         let (incoming, ctx) = (app.incoming.clone(), cc.egui_ctx.clone());
         thread::spawn(move || {
@@ -666,6 +741,7 @@ impl App {
             incoming: Arc::default(),
             history,
             update: Arc::new(Mutex::new(Update::Idle)),
+            renew: Arc::new(Mutex::new(Renew::Idle)),
             button_ready: link::is_set_up(),
             button_error: None,
             choices: Vec::new(),
@@ -869,6 +945,13 @@ impl App {
             let ok = self.have == (true, true);
             let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
             badge(ui, if ok { version } else { "Missing a tool" }, ok);
+            let ready = matches!(&*self.renew.lock().unwrap(), Renew::Ready(_));
+            if ready {
+                ui.add_space(8.0);
+                if ui.add_enabled(!self.working(), plain_button("Restart to update", 36.0)).on_hover_text("A new version of VideoHunter is installed. It is used the next time you open it.").on_disabled_hover_text(WAIT).clicked() {
+                    self.restart(ui.ctx());
+                }
+            }
         });
     }
 
@@ -1409,6 +1492,14 @@ impl App {
             });
             ui.add_space(14.0);
             card(ui, |ui| {
+                ui.label(RichText::new("VideoHunter").font(semi(16.0)));
+                if switch(ui, &mut self.settings.auto_update, "Install new versions automatically") {
+                    self.settings.save();
+                }
+                self.renew_row(ui);
+            });
+            ui.add_space(14.0);
+            card(ui, |ui| {
                 ui.label(RichText::new("Tools").font(semi(16.0)));
                 ui.label(RichText::new("VideoHunter uses yt-dlp to download and ffmpeg to join picture and sound.").size(13.0).color(DIM));
                 ui.add_space(4.0);
@@ -1444,35 +1535,63 @@ impl App {
 }
 
 impl App {
+    /// Søger eller henter: så skal programmerne ikke skiftes ud imens.
+    fn working(&self) -> bool {
+        self.search.is_some() || self.jobs.iter().any(Job::active)
+    }
+
+    /// Åbner den nye udgave, og lukker denne.
+    fn restart(&self, ctx: &egui::Context) {
+        match Command::new(renew::own_exe()).spawn() {
+            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => *self.renew.lock().unwrap() = Renew::Failed(format!("The new version could not be opened: {e}")),
+        }
+    }
+
+    fn renew_row(&mut self, ui: &mut egui::Ui) {
+        let now = self.renew.lock().unwrap().clone();
+        let (text, color) = match &now {
+            Renew::Idle => (format!("You have version {}.", renew::VERSION), DIM),
+            Renew::Checking => ("Looking for a new version…".into(), DIM),
+            Renew::Newest => (format!("You have the newest version ({}).", renew::VERSION), GOOD),
+            Renew::Loading(v, p) => (format!("Downloading version {v}… {:.0}%", p * 100.0), DIM),
+            Renew::Ready(v) => (format!("Version {v} is ready. Restart VideoHunter to use it."), GOOD),
+            Renew::Failed(e) => (e.clone(), BAD),
+        };
+        let ready = matches!(now, Renew::Ready(_));
+        let label = match now {
+            Renew::Checking | Renew::Loading(..) => None,
+            _ => Some(if ready { "Restart now" } else { "Update VideoHunter" }),
+        };
+        if !action_row(ui, label, !ready || !self.working(), &text, color) {
+        } else if ready {
+            self.restart(ui.ctx());
+        } else {
+            *self.renew.lock().unwrap() = Renew::Checking;
+            let (state, ctx) = (self.renew.clone(), ui.ctx().clone());
+            thread::spawn(move || renew_self(&state, &ctx));
+        }
+    }
+
     fn update_row(&mut self, ui: &mut egui::Ui) {
         let now = self.update.lock().unwrap().clone();
-        let working = self.search.is_some() || self.jobs.iter().any(Job::active);
-        ui.horizontal(|ui| {
-            ui.set_min_height(38.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if now == Update::Busy {
-                    ui.add(egui::Spinner::new().size(20.0).color(ACCENT));
-                } else if ui.add_enabled(!working, plain_button("Update yt-dlp", 36.0)).on_disabled_hover_text("Wait until the downloads are finished.").clicked() {
-                    *self.update.lock().unwrap() = Update::Busy;
-                    let (update, version, ctx) = (self.update.clone(), self.version.clone(), ui.ctx().clone());
-                    thread::spawn(move || {
-                        let r = engine::update();
-                        *version.lock().unwrap() = engine::ytdlp().and_then(|e| engine::version(&e));
-                        *update.lock().unwrap() = Update::Done(r);
-                        ctx.request_repaint();
-                    });
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let (text, color) = match now {
-                        Update::Idle => ("If a site stops working, an update usually fixes it.".into(), DIM),
-                        Update::Busy => ("Updating yt-dlp. This can take a minute…".into(), DIM),
-                        Update::Done(Ok(t)) => (t, GOOD),
-                        Update::Done(Err(t)) => (t, BAD),
-                    };
-                    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(color)).wrap());
-                });
+        let label = (now != Update::Busy).then_some("Update yt-dlp");
+        let (text, color) = match now {
+            Update::Idle => ("If a site stops working, an update usually fixes it.".into(), DIM),
+            Update::Busy => ("Updating yt-dlp. This can take a minute…".into(), DIM),
+            Update::Done(Ok(t)) => (t, GOOD),
+            Update::Done(Err(t)) => (t, BAD),
+        };
+        if action_row(ui, label, !self.working(), &text, color) {
+            *self.update.lock().unwrap() = Update::Busy;
+            let (update, version, ctx) = (self.update.clone(), self.version.clone(), ui.ctx().clone());
+            thread::spawn(move || {
+                let r = engine::update();
+                *version.lock().unwrap() = engine::ytdlp().and_then(|e| engine::version(&e));
+                *update.lock().unwrap() = Update::Done(r);
+                ctx.request_repaint();
             });
-        });
+        }
     }
 
     fn button_card(&mut self, ui: &mut egui::Ui) {
@@ -1613,6 +1732,7 @@ impl App {
 }
 
 fn main() -> eframe::Result {
+    renew::own_exe(); // før en opdatering omdøber filen
     link::move_in();
     if link::from_browser() {
         link::host();
@@ -1802,6 +1922,21 @@ mod tests {
         assert_eq!(h.app.choices.iter().filter(|c| c.taken()).count(), 3);
         h.press("Close list");
         assert!(h.app.choices.is_empty() && h.app.jobs.len() == 3);
+    }
+
+    #[test]
+    #[ignore]
+    fn net_vindue_viser_ny_udgave() {
+        let mut h = hand("en.html");
+        assert!(!h.texts.iter().any(|t| t.0 == "Restart to update"));
+        *h.app.renew.lock().unwrap() = Renew::Ready("9.0.0".into());
+        h.frame(vec![]);
+        h.at("Restart to update");
+        h.press("Find videos");
+        assert!(h.app.search.is_some() && h.app.working());
+        h.press("Restart to update"); // slået fra under en søgning
+        assert!(matches!(&*h.app.renew.lock().unwrap(), Renew::Ready(_)));
+        h.until("søgningen", |a| a.search.is_none());
     }
 
     #[test]

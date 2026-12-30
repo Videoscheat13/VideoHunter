@@ -26,6 +26,7 @@ The exe isn't code-signed, so Windows may say "Windows protected your PC" the fi
 - **Subtitles**: Danish, English, both or all, saved inside the video file when the site has them.
 - **History**: a list of what you have downloaded, kept only on your PC.
 - **Browser button**: an extension for Chrome and Edge that sends the page you are on to VideoHunter. Set it up under **Settings → Browser button**.
+- **Updates itself**: when it opens, VideoHunter asks GitHub for a newer version, checks the file's SHA-256, and installs it for the next start. Turn it off under **Settings → VideoHunter**.
 
 VideoHunter doesn't get around payment or copy protection (DRM). If a site only gives out a short preview, the video is marked **Preview only**. Download only what you have the right to.
 
@@ -54,5 +55,6 @@ For those, run `python tests-site/server.py <empty folder>`, set `VH_TEST=http:/
 | `src/engine.rs` | Looking up and downloading with yt-dlp and ffmpeg |
 | `src/sniff.rs` | Finding videos through a hidden or visible browser |
 | `src/link.rs` | The connection to the browser button |
+| `src/renew.rs` | Updating VideoHunter itself |
 | `src/history.rs` | The download history |
 | `extension/` | The browser button itself |
