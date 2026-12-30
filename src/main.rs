@@ -130,12 +130,68 @@ fn plain_button(text: &str, height: f32) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).font(semi(14.0))).min_size(Vec2::new(0.0, height))
 }
 
-/// En tynd bjælke uden kant.
+/// En tynd bjælke uden kant. Er der intet at måle endnu, glider et stykke stille frem og tilbage.
 fn bar(ui: &mut egui::Ui, part: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 2.5, BTN_HOVER);
-    let full = egui::Rect::from_min_size(rect.min, Vec2::new((rect.width() * part.clamp(0.0, 1.0)).max(5.0), 5.0));
-    ui.painter().rect_filled(full, 2.5, ACCENT);
+    let (from, wide) = if part > 0.0 {
+        (0.0, (rect.width() * part.min(1.0)).max(5.0))
+    } else {
+        ui.ctx().request_repaint_after(FRAME);
+        let wide = rect.width() * 0.22;
+        let swing = 0.5 - 0.5 * (ui.input(|i| i.time) * 1.8).cos() as f32;
+        ((rect.width() - wide) * swing, wide)
+    };
+    fill(ui, egui::Rect::from_min_size(rect.min + Vec2::new(from, 0.0), Vec2::new(wide, 5.0)), 2.5);
+}
+
+/// Den lyserøde del af en bjælke. Den må slutte midt i en pixel, ellers flytter den sig i små hop.
+fn fill(ui: &egui::Ui, rect: egui::Rect, round: f32) {
+    ui.painter().add(egui::epaint::RectShape::filled(rect, round, ACCENT).with_round_to_pixels(false));
+}
+
+const FRAME: Duration = Duration::from_millis(16);
+
+/// Fremdriften kommer i ryk; her glider den fra det ene tal til det næste.
+#[derive(Clone, Copy)]
+struct Glide {
+    shown: f32,
+    goal: f32,
+    /// Hvornår målet sidst flyttede sig, og hvor længe der plejer at gå.
+    moved: f64,
+    gap: f64,
+    seen: f64,
+}
+
+impl Glide {
+    fn new(goal: f32, now: f64) -> Self {
+        Self { shown: goal, goal, moved: now, gap: 0.5, seen: now }
+    }
+    /// Kommer aldrig foran det rigtige tal, og går kun tilbage, når der startes forfra.
+    fn step(&mut self, goal: f32, now: f64) -> f32 {
+        if goal < self.goal {
+            *self = Self::new(goal, now);
+        } else if goal > self.goal {
+            self.gap = self.gap * 0.7 + (now - self.moved) * 0.3;
+            (self.goal, self.moved) = (goal, now);
+        }
+        let pace = self.gap.clamp(0.35, 1.5);
+        self.shown += (self.goal - self.shown) * (1.0 - (-(now - self.seen) / pace).exp()) as f32;
+        self.seen = now;
+        self.shown
+    }
+}
+
+/// Hvor langt en hentning skal vises. Flisen og rækken nedenunder deler tallet.
+fn glide(ctx: &egui::Context, job: &Arc<Mutex<Progress>>, goal: f32) -> f32 {
+    let (id, now) = (egui::Id::unique(("fremdrift", Arc::as_ptr(job) as usize)), ctx.input(|i| i.time));
+    let mut g = ctx.data(|d| d.get_temp::<Glide>(id)).unwrap_or(Glide::new(goal, now));
+    let shown = g.step(goal, now);
+    ctx.data_mut(|d| d.insert_temp(id, g));
+    if goal - shown > 0.0002 {
+        ctx.request_repaint_after(FRAME);
+    }
+    shown
 }
 
 /// Skyderen under et preview. `cut` er det stykke, der er valgt. Giver også, hvor på bjælken (0 til 1) musen holder.
@@ -503,6 +559,19 @@ struct Work {
 
 type Queue = Arc<(Mutex<VecDeque<Work>>, Condvar)>;
 
+/// Dem, der venter, i den rækkefølge de bliver hentet.
+fn line_up(queue: &Queue) -> Vec<Arc<Mutex<Progress>>> {
+    queue.0.lock().unwrap().iter().filter(|w| !w.stop.stopped()).map(|w| w.progress.clone()).collect()
+}
+
+fn place_text(place: Option<usize>) -> String {
+    match place {
+        Some(0) => "Next in line".into(),
+        Some(n) => format!("Number {} in line", n + 1),
+        None => "Starting…".into(),
+    }
+}
+
 fn worker(queue: Queue, history: History, ctx: egui::Context) {
     loop {
         let work = {
@@ -719,10 +788,9 @@ impl App {
         thread::spawn(sniff::tidy);
         let queue = Queue::default();
         let history = History::load();
-        for _ in 0..2 {
-            let (q, h, ctx) = (queue.clone(), history.clone(), ctx.clone());
-            thread::spawn(move || worker(q, h, ctx));
-        }
+        // Én arbejder: der hentes én video ad gangen, og resten venter i kø.
+        let (q, h, redraw) = (queue.clone(), history.clone(), ctx.clone());
+        thread::spawn(move || worker(q, h, redraw));
         let version = Arc::new(Mutex::new(None));
         let (v, redraw) = (version.clone(), ctx.clone());
         thread::spawn(move || {
@@ -1126,6 +1194,7 @@ impl App {
                     let tile = tile.on_hover_text(&about);
                     let image = egui::Rect::from_min_size(rect.min, Vec2::new(wide, picture_h));
                     let progress = c.progress();
+                    let part = c.job.as_ref().zip(progress.as_ref()).map_or(0.0, |(j, p)| glide(ui.ctx(), j, p.part));
                     let taken = c.taken();
                     let mark = egui::pos2(image.right() - 22.0, image.top() + 22.0);
                     let id = ui.scope_id().with(("flise", i));
@@ -1155,14 +1224,14 @@ impl App {
                     if let Some(p) = progress.filter(|_| taken) {
                         let (text, color) = match p.state {
                             State::Done { .. } => ("✓ Saved".to_string(), GOOD),
-                            State::Working => (format!("{:.0}%", p.part * 100.0), ACCENT_HOVER),
+                            State::Working => (format!("{:.0}%", part * 100.0), ACCENT_HOVER),
                             _ => ("Waiting".into(), DIM),
                         };
                         ui.painter().text(place.right_center() - Vec2::new(4.0, 0.0), egui::Align2::RIGHT_CENTER, text, semi(13.0), color);
                         if p.state == State::Working {
                             let line = egui::Rect::from_min_max(image.left_bottom() - Vec2::new(-1.0, 4.0), image.right_bottom() - Vec2::new(1.0, 0.0));
                             ui.painter().rect_filled(line, 0.0, BTN_HOVER);
-                            ui.painter().rect_filled(line.with_max_x(line.left() + line.width() * p.part), 0.0, ACCENT);
+                            fill(ui, line.with_max_x(line.left() + line.width() * part), 0.0);
                         }
                     } else {
                         let b = ui.interact(place, id.with("hent"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1375,8 +1444,10 @@ impl App {
             });
         });
         let mut retry = None;
+        let line = line_up(&self.queue);
         for (i, j) in self.jobs.iter_mut().enumerate() {
             let p = j.progress.lock().unwrap().clone();
+            let part = glide(ui.ctx(), &j.progress, p.part);
             ui.push_id(i, |ui| {
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1392,8 +1463,8 @@ impl App {
                                 ui.add_space(if p.state == State::Working { 2.0 } else { 9.0 });
                                 ui.add(egui::Label::new(RichText::new(&j.title).font(semi(14.5))).truncate());
                                 let (text, color) = match &p.state {
-                                    State::Waiting => ("Waiting in line".to_string(), DIM),
-                                    State::Working => (p.text.clone(), DIM),
+                                    State::Waiting => (place_text(line.iter().position(|p| Arc::ptr_eq(p, &j.progress))), DIM),
+                                    State::Working => (p.text.replace("{}", &format!("{:.0}", part * 100.0)), DIM),
                                     State::Done { file, existed } => {
                                         let folder = file.parent().unwrap_or(Path::new("")).display();
                                         (if *existed { format!("Already in {folder}") } else { format!("✓ Saved in {folder}") }, GOOD)
@@ -1408,7 +1479,7 @@ impl App {
                                 }
                                 if p.state == State::Working {
                                     ui.add_space(2.0);
-                                    bar(ui, p.part);
+                                    bar(ui, part);
                                 }
                             });
                         });
@@ -1917,11 +1988,52 @@ mod tests {
         }
         h.press("Download 2 videos");
         assert_eq!((h.app.jobs.len(), h.app.choices.len()), (3, 10)); // listen bliver, så man kan vælge flere
-        h.until("tre hentet", |a| a.jobs.iter().all(|j| matches!(j.state(), State::Done { .. })));
+        h.until("tre hentet", |a| {
+            let count = |s: State| a.jobs.iter().filter(|j| j.state() == s).count();
+            let line = line_up(&a.queue);
+            assert!(count(State::Working) <= 1 && line.len() <= count(State::Waiting) + 1, "der må kun hentes én ad gangen");
+            a.jobs.iter().all(|j| matches!(j.state(), State::Done { .. }))
+        });
         assert_eq!(std::fs::read_dir(&h.app.settings.folder).unwrap().count(), 3);
         assert_eq!(h.app.choices.iter().filter(|c| c.taken()).count(), 3);
         h.press("Close list");
         assert!(h.app.choices.is_empty() && h.app.jobs.len() == 3);
+    }
+
+    #[test]
+    fn pladsen_i_koen() {
+        let queue = Queue::default();
+        let add = || {
+            let progress = Arc::new(Mutex::new(Progress { state: State::Waiting, text: String::new(), part: 0.0 }));
+            let w = Work { title: String::new(), page: String::new(), target: Target::new("https://a.dk", None), folder: "x".into(), want: Want::default(), log: false, progress: progress.clone(), stop: Stop::default() };
+            let stop = w.stop.clone();
+            queue.0.lock().unwrap().push_back(w);
+            (progress, stop)
+        };
+        let jobs = [add(), add(), add()];
+        let text = |i: usize| place_text(line_up(&queue).iter().position(|p| Arc::ptr_eq(p, &jobs[i].0)));
+        assert_eq!([text(0), text(1), text(2)], ["Next in line", "Number 2 in line", "Number 3 in line"]);
+        jobs[1].1.stop(); // en, der er stoppet, tæller ikke med
+        assert_eq!([text(0), text(2)], ["Next in line", "Number 2 in line"]);
+        queue.0.lock().unwrap().pop_front();
+        assert_eq!([text(0), text(2)], ["Starting…", "Next in line"]);
+    }
+
+    #[test]
+    fn bjaelken_glider() {
+        // yt-dlp melder 4 % mere hvert halve sekund; vinduet tegner 60 gange i sekundet.
+        let (mut g, mut before, mut still) = (Glide::new(0.0, 0.0), 0.0, 0);
+        for frame in 1..=600 {
+            let now = frame as f64 / 60.0;
+            let goal = (now / 0.5).floor() as f32 * 0.04;
+            let shown = g.step(goal, now);
+            assert!(shown >= before && shown <= goal + 1e-6 && shown - before < 0.006, "{now}: {before} -> {shown} af {goal}");
+            still += (frame > 60 && shown - before < 0.0002) as u32;
+            before = shown;
+        }
+        assert!(still == 0 && before > 0.7, "stod stille {still} gange, endte på {before}");
+        assert!((g.step(1.0, 100.0) - 1.0).abs() < 1e-3); // har siden været skjult, er den med igen
+        assert_eq!(g.step(0.0, 100.1), 0.0); // forfra
     }
 
     #[test]

@@ -21,6 +21,7 @@ The exe isn't code-signed, so Windows may say "Windows protected your PC" the fi
 - **Most sites**: yt-dlp is tried first. If it finds nothing, a hidden Chrome or Edge opens the page and looks for the video there.
 - **Open in browser**: for pages where you have to log in or press play yourself. The browser profile is temporary and is deleted afterwards.
 - **Several links at once**: paste a whole list.
+- **Queue**: videos are downloaded one at a time. Add more while one is downloading, and they wait in line.
 - **Clips**: mark a start and an end in the preview and save only that part.
 - **Quality**: Best, 4K, 1440p, 1080p, 720p, 480p, 360p, or sound only as MP3, M4A or WAV.
 - **Subtitles**: Danish, English, both or all, saved inside the video file when the site has them.

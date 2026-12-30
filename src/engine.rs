@@ -708,6 +708,7 @@ pub enum State {
 #[derive(Clone, Debug)]
 pub struct Progress {
     pub state: State,
+    /// "{}" er der, hvor procenten skal stå. Vinduet sætter den ind, så den følger bjælken.
     pub text: String,
     pub part: f32,
 }
@@ -747,7 +748,7 @@ pub fn download_args(target: &Target, folder: &Path, want: &Want) -> Vec<String>
     let mut a: Vec<String> = [
         "--ignore-config", "--no-playlist", "--windows-filenames", "--encoding", "utf-8", "--color", "never",
         "--no-quiet", "--progress", "--newline", "--progress-template",
-        "download:@P|%(info.format_id)s|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+        "download:@P|%(info.format_id)s|%(progress._percent_str)s|%(progress.speed)s|%(progress.eta)s",
         "--print", "before_dl:@N|%(requested_formats.:.format_id)j",
         "--print", "after_move:@F|%(filepath)s",
     ]
@@ -818,7 +819,7 @@ pub fn download(target: &Target, folder: &Path, want: &Want, stop: &Stop, mut re
         let line = String::from_utf8_lossy(&buf);
         let line = line.trim();
         if let Some(p) = line.strip_prefix("@P|") {
-            if let Some((text, part)) = meter.line(p) {
+            if let Some((text, part)) = meter.line(p, Instant::now()) {
                 report(text, part);
             }
         } else if let Some(n) = line.strip_prefix("@N|") {
@@ -848,22 +849,29 @@ struct Meter {
     parts: usize,
     seen: Vec<String>,
     best: f32,
+    /// Hastighederne fra de seneste sekunder, i bytes.
+    speeds: Vec<(Instant, f64)>,
+    /// Sekunder tilbage, da teksten sidst blev skrevet.
+    left: Option<f64>,
+    text: String,
+    written: Option<Instant>,
 }
 
 impl Default for Meter {
     fn default() -> Self {
-        Self { parts: 1, seen: Vec::new(), best: 0.0 }
+        Self { parts: 1, seen: Vec::new(), best: 0.0, speeds: Vec::new(), left: None, text: String::new(), written: None }
     }
 }
 
 impl Meter {
-    /// "format|procent|hastighed|resttid"
-    fn line(&mut self, s: &str) -> Option<(String, f32)> {
+    /// "format|procent|bytes i sekundet|sekunder tilbage"
+    fn line(&mut self, s: &str, now: Instant) -> Option<(String, f32)> {
         let f: Vec<&str> = s.split('|').map(str::trim).collect();
         let [id, percent, speed, eta] = f[..] else { return None };
         let p = percent.trim_end_matches('%').parse::<f32>().ok()? / 100.0;
         if !self.seen.iter().any(|x| x == id) {
             self.seen.push(id.into());
+            self.left = None; // lyden har sin egen resttid
         }
         // Billedet fylder langt det meste, så det får 90 % af bjælken.
         let total = match (self.parts, self.seen.len()) {
@@ -875,13 +883,44 @@ impl Meter {
         if self.best >= 0.999 {
             return Some(("Finishing the file…".into(), 1.0));
         }
-        let mut t = format!("{:.0}%", self.best * 100.0);
-        for (v, after) in [(speed, ""), (eta, " left")] {
-            if !v.is_empty() && v != "NA" && !v.to_lowercase().contains("unknown") {
-                t.push_str(&format!("  ·  {v}{after}"));
+        let number = |v: &str| v.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+        if let Some(v) = number(speed) {
+            self.speeds.push((now, v));
+        }
+        self.speeds.retain(|s| now.duration_since(s.0).as_secs_f64() <= 3.0);
+        // De allerførste tal er vilde gæt, så det første sekund viser kun procenten.
+        if self.written.is_none() {
+            (self.written, self.text) = (Some(now), "{}%".into());
+        }
+        // Tallene skal kunne læses, så de skifter kun én gang i sekundet.
+        let since = self.written.map_or(0.0, |w| now.duration_since(w).as_secs_f64());
+        if since >= 1.0 {
+            self.written = Some(now);
+            // Tæl roligt ned, så længe det passer nogenlunde.
+            self.left = match (number(eta), self.left.map(|l| (l - since).max(0.0))) {
+                (Some(new), Some(old)) if (new - old).abs() <= (old * 0.15).max(2.0) => Some(old),
+                (new, old) => new.or(old),
+            };
+            self.text = "{}%".into();
+            // Den midterste, for enkelte udsving må ikke kunne ses.
+            let mut sorted: Vec<f64> = self.speeds.iter().map(|s| s.1).collect();
+            sorted.sort_by(f64::total_cmp);
+            if let Some(&v) = sorted.get(sorted.len() / 2) {
+                self.text.push_str(&format!("  ·  {}", speed_text(v)));
+            }
+            if let Some(l) = self.left {
+                self.text.push_str(&format!("  ·  {} left", crate::length_text(l)));
             }
         }
-        Some((t, self.best))
+        Some((self.text.clone(), self.best))
+    }
+}
+
+fn speed_text(bytes: f64) -> String {
+    match bytes {
+        b if b >= 9.95e6 => format!("{:.0} MB/s", b / 1e6),
+        b if b >= 1e6 => format!("{:.1} MB/s", b / 1e6),
+        b => format!("{:.0} KB/s", b / 1e3),
     }
 }
 
@@ -960,9 +999,30 @@ mod tests {
     #[test]
     fn bjaelken_gaar_kun_fremad() {
         let mut m = Meter { parts: 2, ..Default::default() };
-        let steps = ["v|50%|1MiB/s|00:03", "v|100%|NA|NA", "a|0%|Unknown B/s|Unknown", "a|100%|NA|NA"];
-        let p: Vec<f32> = steps.iter().map(|s| m.line(s).unwrap().1).collect();
+        let steps = ["v|50%|1048576.5|3", "v|100%|NA|NA", "a|0%|None|NA", "a|100%|NA|NA"];
+        let p: Vec<f32> = steps.iter().map(|s| m.line(s, Instant::now()).unwrap().1).collect();
         assert!(p.windows(2).all(|w| w[0] <= w[1]) && p[3] == 1.0 && p[2] < 1.0, "{p:?}");
+    }
+
+    #[test]
+    fn tallene_er_rolige() {
+        let (mut m, t) = (Meter::default(), Instant::now());
+        let mut at = |ms: u64, s: &str| m.line(s, t + Duration::from_millis(ms)).unwrap().0;
+        assert_eq!(at(0, "v|0.1%|900000000|1"), "{}%"); // det første tal er altid helt skævt
+        for ms in (100..1000).step_by(100) {
+            assert_eq!(at(ms, "v|1%|67000000|76"), "{}%");
+        }
+        assert_eq!(at(1000, "v|2%|67000000|76"), "{}%  ·  67 MB/s  ·  1:16 left");
+        // Et ryk ændrer ikke teksten, og resttiden tæller roligt videre.
+        assert_eq!(at(1300, "v|3%|20000000|200"), "{}%  ·  67 MB/s  ·  1:16 left");
+        assert_eq!(at(2000, "v|4%|67000000|80"), "{}%  ·  67 MB/s  ·  1:15 left");
+        // Går det virkelig langsommere, retter begge tal sig hurtigt.
+        for ms in (2100..4200).step_by(100) {
+            at(ms, "v|5%|2000000|900");
+        }
+        assert_eq!(at(5200, "v|6%|2000000|898"), "{}%  ·  2.0 MB/s  ·  14:58 left");
+        assert_eq!(Meter::default().line("v|1%|NA|None", t).unwrap().0, "{}%");
+        assert_eq!([950.0, 1.54e6, 9.96e6].map(speed_text), ["1 KB/s", "1.5 MB/s", "10 MB/s"]);
     }
 
     #[test]
