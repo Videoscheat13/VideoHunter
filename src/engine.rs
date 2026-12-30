@@ -1,6 +1,7 @@
 //! Finder og henter videoer med yt-dlp. ffmpeg samler billede og lyd og laver de små billeder.
 
 use crate::sniff::{self, Cookie, Watch};
+use crate::sound;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
@@ -10,24 +11,25 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const NO_WINDOW: u32 = 0x0800_0000;
 pub const THUMB: (usize, usize) = (160, 90);
 
 /// (nøgle, tekst på knappen, argumenter til yt-dlp). "res:1080" er "højst 1080p". Ved samme
 /// opløsning foretrækkes H.264/AAC, som kan afspilles overalt.
+// channels:2: surround bliver lavere og utydeligere i almindelige højttalere og i MP3.
 pub const QUALITIES: [(&str, &str, &[&str]); 10] = [
-    ("best", "Best", &["-S", "res,vcodec:h264,acodec:aac", "--merge-output-format", "mp4/mkv"]),
-    ("2160", "4K", &["-S", "res:2160,vcodec:h264,acodec:aac", "--merge-output-format", "mp4/mkv"]),
-    ("1440", "1440p", &["-S", "res:1440,vcodec:h264,acodec:aac", "--merge-output-format", "mp4/mkv"]),
-    ("1080", "1080p", &["-S", "res:1080,vcodec:h264,acodec:aac", "--merge-output-format", "mp4/mkv"]),
-    ("720", "720p", &["-S", "res:720,vcodec:h264,acodec:aac", "--merge-output-format", "mp4/mkv"]),
-    ("480", "480p", &["-S", "res:480,vcodec:h264,acodec:aac", "--merge-output-format", "mp4/mkv"]),
-    ("360", "360p", &["-S", "res:360,vcodec:h264,acodec:aac", "--merge-output-format", "mp4/mkv"]),
-    ("mp3", "MP3", &["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"]),
-    ("m4a", "M4A", &["-f", "ba[ext=m4a]/ba/b", "-x", "--audio-format", "m4a", "--audio-quality", "0"]),
-    ("wav", "WAV", &["-f", "ba/b", "-x", "--audio-format", "wav"]),
+    ("best", "Best", &["-S", "res,vcodec:h264,channels:2,acodec:aac", "--merge-output-format", "mp4/mkv"]),
+    ("2160", "4K", &["-S", "res:2160,vcodec:h264,channels:2,acodec:aac", "--merge-output-format", "mp4/mkv"]),
+    ("1440", "1440p", &["-S", "res:1440,vcodec:h264,channels:2,acodec:aac", "--merge-output-format", "mp4/mkv"]),
+    ("1080", "1080p", &["-S", "res:1080,vcodec:h264,channels:2,acodec:aac", "--merge-output-format", "mp4/mkv"]),
+    ("720", "720p", &["-S", "res:720,vcodec:h264,channels:2,acodec:aac", "--merge-output-format", "mp4/mkv"]),
+    ("480", "480p", &["-S", "res:480,vcodec:h264,channels:2,acodec:aac", "--merge-output-format", "mp4/mkv"]),
+    ("360", "360p", &["-S", "res:360,vcodec:h264,channels:2,acodec:aac", "--merge-output-format", "mp4/mkv"]),
+    ("mp3", "MP3", &["-f", "ba/b", "-S", "channels:2", "-x", "--audio-format", "mp3", "--audio-quality", "0"]),
+    ("m4a", "M4A", &["-f", "ba[ext=m4a]/ba/b", "-S", "channels:2", "-x", "--audio-format", "m4a", "--audio-quality", "0"]),
+    ("wav", "WAV", &["-f", "ba/b", "-S", "channels:2", "-x", "--audio-format", "wav"]),
 ];
 
 pub fn quality(key: &str) -> &'static (&'static str, &'static str, &'static [&'static str]) {
@@ -125,7 +127,28 @@ fn updated(before: Option<String>, after: Option<String>, code: Option<i32>, tex
 pub fn links_in(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let words = text.split(|c: char| c.is_whitespace() || "<>\"".contains(c)).map(|w| w.trim_matches([',', ';']));
-    words.filter(|w| is_link(w) && seen.insert(w.to_string())).map(String::from).collect()
+    words.filter(|w| is_link(w)).map(whole_post).filter(|w| seen.insert(w.to_string())).map(String::from).collect()
+}
+
+fn on_x(link: &str) -> bool {
+    ["x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com"].contains(&host(link).to_lowercase().as_str())
+}
+
+/// Et opslag på X, som kan have videoer i kommentarerne.
+pub fn has_comments(link: &str) -> bool {
+    on_x(link) && sniff::post_id(link).is_some()
+}
+
+/// Et link til én video i et opslag på X ("…/status/123/video/2") bliver til linket til hele
+/// opslaget, så alle videoerne kommer med.
+fn whole_post(link: &str) -> &str {
+    if !on_x(link) {
+        return link;
+    }
+    let Some(id) = link.find("/status/").map(|i| i + "/status/".len()) else { return link };
+    let end = link[id..].find(|c: char| !c.is_ascii_digit()).map_or(link.len(), |n| id + n);
+    let one = ["/video/", "/photo/"].iter().any(|p| link[end..].starts_with(p));
+    if one && end > id { &link[..end] } else { link }
 }
 
 pub fn is_link(s: &str) -> bool {
@@ -264,7 +287,8 @@ pub struct Lookup {
 }
 
 /// Kører et program færdigt og giver det, det skrev (stdout, stderr). `Ok(None)`: stoppet.
-fn run(c: &mut Command, stop: &Stop) -> Result<Option<(Vec<u8>, String)>, String> {
+/// `watch`: yt-dlp fortæller undervejs, hvad den laver. Det vises, og kun svaret (JSON) gives videre.
+fn run(c: &mut Command, stop: &Stop, watch: Option<&Watch>) -> Result<Option<(Vec<u8>, String)>, String> {
     let Some(mut child) = stop.spawn(c)? else { return Ok(None) };
     let mut stderr = child.stderr.take().unwrap();
     let errors = thread::spawn(move || {
@@ -273,22 +297,76 @@ fn run(c: &mut Command, stop: &Stop) -> Result<Option<(Vec<u8>, String)>, String
         String::from_utf8_lossy(&b).into_owned()
     });
     let mut out = Vec::new();
-    let _ = child.stdout.take().unwrap().read_to_end(&mut out);
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    if let Some(w) = watch {
+        let (mut line, mut list) = (Vec::new(), String::new());
+        while { line.clear(); stdout.read_until(b'\n', &mut line).unwrap_or(0) > 0 } {
+            if line[0] == b'{' {
+                out.extend_from_slice(&line);
+            } else if let Some(t) = step(&String::from_utf8_lossy(&line), &mut list) {
+                w.say(&t);
+            }
+        }
+    } else {
+        let _ = stdout.read_to_end(&mut out);
+    }
     let _ = child.wait();
     stop.ended(child.id());
     let errors = errors.join().unwrap_or_default();
     Ok((!stop.stopped()).then_some((out, errors)))
 }
 
+/// En linje fra yt-dlp, sagt så man kan forstå den. `list` er navnet på den kanal eller spilleliste,
+/// der læses. `None`: ikke noget, der er værd at vise.
+fn step(line: &str, list: &mut String) -> Option<String> {
+    let text = line.trim().strip_prefix('[')?.split_once("] ")?.1;
+    if let Some(name) = text.strip_prefix("Downloading playlist: ") {
+        *list = name.chars().take(45).collect();
+        return Some(format!("Reading “{list}”…"));
+    }
+    let number = |after: &str| text.split_once(after)?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok();
+    if !list.is_empty() {
+        if let Some(n) = number(" page ") {
+            return Some(format!("Reading “{list}”  ·  page {n}"));
+        }
+        if let Some(n) = number(": Downloading ").filter(|_| text.contains(" items")) {
+            return Some(format!("Found {n} videos in “{list}”. Making the list…"));
+        }
+        return None;
+    }
+    let low = text.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    let say = if has(&["downloading webpage"]) {
+        "Reading the page…"
+    } else if has(&["extracting information"]) {
+        "Looking for videos on the page…"
+    } else if has(&["m3u8", "mpd"]) {
+        "Checking which qualities there are…"
+    } else if has(&["player", "js challenge", "json", "config"]) {
+        "Getting the video’s details…"
+    } else {
+        return None;
+    };
+    Some(say.into())
+}
+
+pub fn host(url: &str) -> &str {
+    let h = url.split('/').nth(2).unwrap_or(url);
+    h.strip_prefix("www.").unwrap_or(h)
+}
+
 type Entry = (Found, Vec<String>);
 
 /// Spørger yt-dlp, hvad der er på en adresse. `Ok(None)`: stoppet.
-fn ask(url: &str, via: Option<&Via>, stop: &Stop) -> Result<Option<Vec<Entry>>, String> {
+fn ask(url: &str, via: Option<&Via>, stop: &Stop, watch: Option<&Watch>) -> Result<Option<Vec<Entry>>, String> {
     let exe = ytdlp().ok_or("yt-dlp is missing. See Settings.")?;
     let mut c = command(&exe);
     c.args(["--ignore-config", "--no-playlist", "--flat-playlist", "--encoding", "utf-8", "--color", "never", "--socket-timeout", "15", "-J"]);
+    if watch.is_some() {
+        c.arg("--no-quiet");
+    }
     let _cookies = add_via(&mut c, via);
-    let Some((json, errors)) = run(c.args(["--", url]), stop)? else { return Ok(None) };
+    let Some((json, errors)) = run(c.args(["--", url]), stop, watch)? else { return Ok(None) };
     let found = serde_json::from_slice::<Value>(&json).ok().filter(Value::is_object).map(|v| entries(&v, url));
     match found {
         Some(f) if !f.is_empty() => Ok(Some(f)),
@@ -299,8 +377,8 @@ fn ask(url: &str, via: Option<&Via>, stop: &Stop) -> Result<Option<Vec<Entry>>, 
 /// Finder videoerne på en side: først med yt-dlp, og ellers ved at åbne siden i en usynlig browser.
 /// `Ok(None)`: stoppet af brugeren.
 pub fn lookup(url: &str, stop: &Stop, watch: &Watch) -> Result<Option<Lookup>, String> {
-    watch.say("Looking for videos…");
-    let errors = match ask(url, None, stop) {
+    watch.say(&format!("Contacting {}…", host(url)));
+    let errors = match ask(url, None, stop, Some(watch)) {
         Ok(found) => return Ok(found.map(unique)),
         Err(e) if e.starts_with("yt-dlp") => return Err(e),
         Err(e) => e,
@@ -322,16 +400,21 @@ pub const NOTHING: &str = "No video was found on that page.";
 
 /// Åbner siden i browseren og slår det op, som den afspiller. `show`: i et synligt vindue.
 pub fn browse(url: &str, stop: &Stop, watch: &Watch, show: bool) -> Result<Option<Lookup>, String> {
-    watch.say("Opening the page in a hidden browser. This can take up to half a minute…");
+    watch.say("No video in the page itself, so starting a hidden browser…");
     let Some(page) = sniff::visit(url, stop, watch, show)? else { return Ok(None) };
-    watch.say("Checking the videos…");
     let referer = ("Referer".to_string(), page.url.clone());
     let mut tries: Vec<(String, Via, bool)> = Vec::new();
     if show {
         // Er brugeren logget ind nu, kan yt-dlp måske selv læse siden.
         tries.push((page.url.clone(), Via { cookies: page.cookies.clone(), ..Default::default() }, false));
     }
-    for m in &page.media {
+    // På X har hvert svar sit eget link, og det giver bedre navne og kvaliteter end det, der afspilles.
+    let main = sniff::post_id(&page.url).filter(|_| show);
+    let posts = page.posts.iter().filter(|p| sniff::post_id(p) != main);
+    let own = tries.len();
+    tries.extend(posts.map(|p| (p.clone(), Via::default(), false)));
+    let posts = own..tries.len();
+    for m in page.media.iter().filter(|_| page.posts.is_empty()) {
         let mut headers = m.headers.clone();
         if !headers.iter().any(|h| h.0.eq_ignore_ascii_case("referer")) {
             headers.push(referer.clone());
@@ -340,14 +423,23 @@ pub fn browse(url: &str, stop: &Stop, watch: &Watch, show: bool) -> Result<Optio
     }
     tries.extend(page.embeds.iter().map(|u| (u.clone(), Via { headers: vec![referer.clone()], ..Default::default() }, false)));
 
-    let answers: Vec<Mutex<Option<Result<Option<Vec<Entry>>, String>>>> = tries.iter().map(|_| Mutex::new(None)).collect();
+    type Answer = (Result<Option<Vec<Entry>>, String>, Option<Via>);
+    let answers: Vec<Mutex<Option<Answer>>> = tries.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     thread::scope(|s| {
         for _ in 0..tries.len().min(3) {
             s.spawn(|| {
-                while let Some((url, via, _)) = tries.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let i = tries.iter().position(|t| std::ptr::eq(&t.0, url)).unwrap();
-                    *answers[i].lock().unwrap() = Some(ask(url, Some(via), stop));
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((url, via, _)) = tries.get(i) else { break };
+                    watch.say(&if tries.len() == 1 { "Checking the video…".into() } else { format!("Checking video {} of {}…", i + 1, tries.len()) });
+                    let mut answer = (ask(url, Some(via), stop, None), None);
+                    // Nogle svar kan kun ses af den, der er logget ind.
+                    if answer.0.is_err() && posts.contains(&i) && !page.cookies.is_empty() && !stop.stopped() {
+                        let mine = Via { cookies: page.cookies.clone(), ..Default::default() };
+                        answer = (ask(url, Some(&mine), stop, None), Some(mine));
+                    }
+                    *answers[i].lock().unwrap() = Some(answer);
                 }
             });
         }
@@ -358,8 +450,11 @@ pub fn browse(url: &str, stop: &Stop, watch: &Watch, show: bool) -> Result<Optio
     let (mut found, mut errors) = (Vec::new(), String::new());
     for ((_, via, direct), a) in tries.into_iter().zip(answers) {
         match a.into_inner().unwrap() {
-            Some(Ok(Some(entries))) => found.extend(entries.into_iter().map(|e| (e, via.clone(), direct))),
-            Some(Err(e)) if direct || errors.is_empty() => errors = e,
+            Some((Ok(Some(entries)), used)) => {
+                let via = used.unwrap_or(via);
+                found.extend(entries.into_iter().map(|e| (e, via.clone(), direct)));
+            }
+            Some((Err(e), _)) if direct || errors.is_empty() => errors = e,
             _ => {}
         }
     }
@@ -375,7 +470,7 @@ pub fn browse(url: &str, stop: &Stop, watch: &Watch, show: bool) -> Result<Optio
             via.name = Some(file_name(&f.title, &f.target.url));
         }
         if let Some(s) = &mut f.stream {
-            s.cookies = cookie_lines(&via.cookies, &s.url);
+            s.add_cookies(&via.cookies);
         }
         f.target.via = Some(Arc::new(via));
         f
@@ -490,7 +585,7 @@ fn media_key(url: &str) -> String {
 /// Sidens eget billede af videoen, eller ellers et øjebliksbillede fra selve videoen.
 pub fn picture(f: &Found, page: &str) -> Option<Vec<u8>> {
     f.thumb.as_deref().and_then(|u| thumbnail(u, page)).or_else(|| {
-        let s = f.stream.as_ref()?;
+        let s = f.stream.as_ref()?.views.first()?;
         still(s, "3").or_else(|| still(s, "0"))
     })
 }
@@ -498,7 +593,7 @@ pub fn picture(f: &Found, page: &str) -> Option<Vec<u8>> {
 /// Hvor lang den video, siden faktisk giver, er. Betalingssider oplyser tit hele længden, men
 /// udleverer kun en kort smagsprøve. Kun et svar, når der er tydelig forskel.
 pub fn shorter(f: &Found) -> Option<f64> {
-    let (claimed, s) = (f.duration?, f.stream.as_ref()?);
+    let (claimed, s) = (f.duration?, f.stream.as_ref()?.views.first()?);
     let mut c = command(&ffmpeg()?);
     c.arg("-hide_banner");
     s.open(&mut c, "0");
@@ -508,7 +603,7 @@ pub fn shorter(f: &Found) -> Option<f64> {
     (real > 0.0 && real < claimed * 0.8 && claimed - real > 5.0).then_some(real)
 }
 
-fn still(s: &Stream, at: &str) -> Option<Vec<u8>> {
+fn still(s: &Feed, at: &str) -> Option<Vec<u8>> {
     let (w, h) = THUMB;
     let mut c = command(&ffmpeg()?);
     c.args(["-v", "error"]);
@@ -539,13 +634,26 @@ const VIEW_FPS: f64 = 24.0;
 
 /// En adresse, som ffmpeg kan afspille direkte, og det, siden skal have med i forespørgslen.
 #[derive(Clone, Debug)]
-pub struct Stream {
+struct Feed {
     url: String,
     headers: Vec<(String, String)>,
     cookies: String,
+    /// YouTube afviser nogle adresser, til reklametiden er gået (sekunder siden 1970).
+    ready: f64,
 }
 
-impl Stream {
+/// Billedet og lyden til et preview, det bedste først. Resten er til, hvis siden siger nej.
+#[derive(Clone, Debug)]
+pub struct Stream {
+    views: Vec<Feed>,
+    sounds: Vec<Feed>,
+}
+
+fn unix() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+impl Feed {
     /// Lader ffmpeg åbne videoen `at` sekunder inde.
     fn open(&self, c: &mut Command, at: &str) {
         let clean = |s: &str| s.replace(['\r', '\n'], "");
@@ -559,29 +667,63 @@ impl Stream {
         }
         c.args(["-ss", at, "-i", &clean(&self.url)]);
     }
+
+    /// Venter, til siden vil udlevere videoen.
+    fn wait(&self, over: impl Fn() -> bool) {
+        let begun = Instant::now();
+        while unix() < self.ready && begun.elapsed().as_secs() < 30 && !over() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Stream {
+    fn add_cookies(&mut self, cookies: &[Cookie]) {
+        for f in self.views.iter_mut().chain(&mut self.sounds) {
+            f.cookies = cookie_lines(cookies, &f.url);
+        }
+    }
 }
 
 /// Vælger det format, der er tættest på 480p: skarpt nok til et preview og hurtigt at hente.
 fn stream_of(e: &Value) -> Option<Stream> {
     let formats = e["formats"].as_array().map(Vec::as_slice).unwrap_or_default();
     let all = if formats.is_empty() { std::slice::from_ref(e) } else { formats };
-    let link = |f: &Value, k: &str| f[k].as_str().filter(|u| is_link(u)).map(String::from);
-    let (f, url) = all
-        .iter()
-        .filter(|f| f["vcodec"] != "none" && f["ext"] != "mhtml" && !f["_type"].as_str().is_some_and(|t| t.starts_with("url")))
-        .filter_map(|f| {
-            // DASH ligger i mange små stykker; dér er det oversigten (manifestet), der kan afspilles.
-            let pieces = f["protocol"].as_str().is_some_and(|p| p.contains("dash"));
-            Some((f, link(f, if pieces { "manifest_url" } else { "url" })?))
-        })
-        .min_by_key(|(f, _)| {
-            let plain = f["protocol"].as_str().is_none_or(|p| p.starts_with("http") && !p.contains("dash"));
-            // Ukendt højde kommer sidst: det kan være et lydspor, som yt-dlp ikke kender.
-            f["height"].as_i64().map_or(100_000, |h| (h - 480).abs() * 2) + i64::from(!plain)
-        })?;
-    let headers = f["http_headers"].as_object().or(e["http_headers"].as_object());
-    let headers = headers.into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
-    Some(Stream { url, headers, cookies: String::new() })
+    let now = unix();
+    let late = |f: &Value| f["available_at"].as_f64().is_some_and(|t| t > now);
+    let feed = |f: &Value| {
+        // DASH ligger i mange små stykker; dér er det oversigten (manifestet), der kan afspilles.
+        let pieces = f["protocol"].as_str().is_some_and(|p| p.contains("dash"));
+        let url = f[if pieces { "manifest_url" } else { "url" }].as_str().filter(|u| is_link(u))?.to_string();
+        let headers = f["http_headers"].as_object().or(e["http_headers"].as_object());
+        let headers = headers.into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+        let ready = f["available_at"].as_f64().map_or(0.0, |t| t + 0.5);
+        Some(Feed { url, headers, cookies: String::new(), ready })
+    };
+    let usable = |f: &&Value| f["ext"] != "mhtml" && !f["_type"].as_str().is_some_and(|t| t.starts_with("url")) && feed(f).is_some();
+    // Den bedste af hver slags: siger siden nej til den ene, virker den anden tit.
+    let first = |list: &[&Value]| {
+        let mut kinds = HashSet::new();
+        list.iter().filter(|f| kinds.insert(f["protocol"].as_str().unwrap_or_default().to_string())).take(3).filter_map(|f| feed(f)).collect::<Vec<_>>()
+    };
+
+    let mut views: Vec<&Value> = all.iter().filter(usable).filter(|f| f["vcodec"] != "none").collect();
+    views.sort_by_key(|f| {
+        let plain = f["protocol"].as_str().is_none_or(|p| p.starts_with("http") && !p.contains("dash"));
+        // Ukendt højde kommer sidst: det kan være et lydspor, som yt-dlp ikke kender.
+        f["height"].as_i64().map_or(100_000, |h| (h - 480).abs() * 2) + i64::from(!plain) + if late(f) { 300 } else { 0 }
+    });
+    let mut sounds: Vec<&Value> = all.iter().filter(usable).filter(|f| f["vcodec"] == "none" && f["acodec"] != "none").collect();
+    sounds.sort_by_key(|f| {
+        // Det oprindelige sprog før de oversatte, og så det, der er klar og ikke fylder for meget.
+        let rate = f["abr"].as_f64().map_or(64, |a| (a as i64 - 128).abs());
+        (-f["language_preference"].as_i64().unwrap_or(0), late(f), rate)
+    });
+    // Har billedet selv lyd, er det den, der skal høres.
+    let own = views.first().filter(|f| f["acodec"] != "none").and_then(|f| feed(f));
+    let sounds = own.into_iter().chain(first(&sounds)).collect();
+    let views = first(&views);
+    (!views.is_empty()).then_some(Stream { views, sounds })
 }
 
 /// Slår en enkelt video op for at finde ud af, hvor den kan afspilles. `Ok(None)`: stoppet.
@@ -594,12 +736,14 @@ pub fn resolve(target: &Target, stop: &Stop) -> Result<Option<Stream>, String> {
     }
     let via = target.via.as_deref();
     let _cookies = add_via(&mut c, via);
-    let Some((json, errors)) = run(c.args(["--", &target.url]), stop)? else { return Ok(None) };
+    let Some((json, errors)) = run(c.args(["--", &target.url]), stop, None)? else { return Ok(None) };
     let v: Value = serde_json::from_slice(&json).unwrap_or_default();
     let e = if v["_type"] == "playlist" { &v["entries"][0] } else { &v };
     match stream_of(e) {
         Some(mut s) => {
-            s.cookies = via.map_or(String::new(), |v| cookie_lines(&v.cookies, &s.url));
+            if let Some(v) = via {
+                s.add_cookies(&v.cookies);
+            }
             Ok(Some(s))
         }
         None if errors.contains("ERROR:") => Err(explain(&errors)),
@@ -611,11 +755,123 @@ pub enum View {
     /// Et billede (VIEW stort, RGBA) og hvor i videoen det er, i sekunder.
     Frame(Vec<u8>, f64),
     Length(f64),
+    /// Der er ingen lyd at høre.
+    Silent,
 }
 
-/// Afspiller videoen uden lyd fra `start` sekunder i normal fart. Vender tilbage, når den er slut
-/// eller bliver stoppet. ffmpeg venter af sig selv, når der ikke læses, så pause er bare at vente.
-pub fn play(s: &Stream, start: f64, stop: &Stop, paused: &AtomicBool, on: impl Fn(View) + Sync) -> Result<(), String> {
+/// Hvor i videoen vi er, og hvornår det blev målt. `None`: pause, eller ikke begyndt.
+type Clock = Mutex<Option<(f64, Instant)>>;
+
+/// Lydens eget program, så det kan lukkes, når billedet er færdigt.
+#[derive(Default)]
+struct Voice {
+    over: AtomicBool,
+    pid: Mutex<Option<u32>>,
+}
+
+/// Afspiller videoen fra `start` sekunder i normal fart. Vender tilbage, når den er slut eller
+/// bliver stoppet. Lyden kan tændes og slukkes undervejs med `sound`.
+pub fn play(s: &Stream, start: f64, stop: &Stop, paused: &AtomicBool, sound: &AtomicBool, on: impl Fn(View) + Sync) -> Result<(), String> {
+    let (clock, voice) = (Clock::default(), Voice::default());
+    thread::scope(|scope| {
+        scope.spawn(|| listen(s, stop, sound, &clock, &voice, &on));
+        let mut r = Ok(());
+        for v in &s.views {
+            v.wait(|| stop.stopped());
+            r = show(v, start, stop, paused, &clock, &on);
+            if r.is_ok() || stop.stopped() {
+                break;
+            }
+        }
+        if r.is_ok() && !stop.stopped() {
+            thread::sleep(Duration::from_millis(120)); // det sidste af lyden
+        }
+        voice.over.store(true, Ordering::Relaxed);
+        if let Some(pid) = *voice.pid.lock().unwrap() {
+            kill(pid);
+        }
+        r
+    })
+}
+
+/// Lyden til et preview. Den følger billedets ur: er den bagud, springes der over, og er den
+/// foran, ventes der. Slukket lyd spilles som stilhed, så den kan tændes igen med det samme.
+fn listen(s: &Stream, stop: &Stop, sound: &AtomicBool, clock: &Clock, voice: &Voice, on: &(impl Fn(View) + Sync)) {
+    let over = || voice.over.load(Ordering::Relaxed) || stop.stopped();
+    // Går billedet i stå, skal lyden også vente.
+    let now = || clock.lock().unwrap().map(|(at, seen)| at + seen.elapsed().as_secs_f64().min(0.25));
+    if s.sounds.is_empty() {
+        return on(View::Silent);
+    }
+    // Hent først lyden, når nogen vil høre den.
+    while !sound.load(Ordering::Relaxed) || now().is_none() {
+        if over() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let Some(mut speaker) = sound::Speaker::open() else { return on(View::Silent) };
+    let mut gain = 0.0f32;
+    for feed in &s.sounds {
+        feed.wait(over);
+        let (Some(exe), mut t) = (ffmpeg(), now().unwrap_or(0.0)) else { return };
+        let mut c = command(&exe);
+        c.args(["-v", "quiet"]);
+        feed.open(&mut c, &format!("{t:.3}"));
+        c.args(["-vn", "-sn", "-map", "0:a:0", "-ac", "2", "-ar", &sound::RATE.to_string(), "-f", "s16le", "-"]).stderr(Stdio::null());
+        let mut child = {
+            let mut pid = voice.pid.lock().unwrap();
+            if over() {
+                return;
+            }
+            let Ok(Some(child)) = stop.spawn(&mut c) else { return };
+            *pid = Some(child.id());
+            child
+        };
+        let mut out = BufReader::with_capacity(sound::CHUNK * 8, child.stdout.take().unwrap());
+        let (mut raw, mut heard) = (vec![0u8; sound::CHUNK * 2], false);
+        'all: while out.read_exact(&mut raw).is_ok() {
+            heard = true;
+            loop {
+                if over() {
+                    break 'all;
+                }
+                let Some(now) = now() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let early = t - speaker.queued() - now;
+                if early < -0.06 {
+                    break;
+                }
+                if early <= 0.01 && speaker.room() {
+                    let goal = if sound.load(Ordering::Relaxed) { 1.0 } else { 0.0 };
+                    let mut pcm = [0i16; sound::CHUNK];
+                    for (to, from) in pcm.chunks_exact_mut(2).zip(raw.chunks_exact(4)) {
+                        gain += (goal - gain).clamp(-0.002, 0.002); // blødt, så det ikke knalder
+                        to[0] = (f32::from(i16::from_le_bytes([from[0], from[1]])) * gain) as i16;
+                        to[1] = (f32::from(i16::from_le_bytes([from[2], from[3]])) * gain) as i16;
+                    }
+                    speaker.write(&pcm);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            t += sound::CHUNK_TIME;
+        }
+        *voice.pid.lock().unwrap() = None;
+        let _ = child.kill();
+        let _ = child.wait();
+        stop.ended(child.id());
+        if heard || over() {
+            return;
+        }
+    }
+    on(View::Silent);
+}
+
+/// Billederne fra én adresse. ffmpeg venter af sig selv, når der ikke læses, så pause er bare at vente.
+fn show(s: &Feed, start: f64, stop: &Stop, paused: &AtomicBool, clock: &Clock, on: &(impl Fn(View) + Sync)) -> Result<(), String> {
     let (w, h) = VIEW;
     let mut c = command(&ffmpeg().ok_or("ffmpeg is missing. See Settings.")?);
     c.args(["-hide_banner", "-nostats"]);
@@ -627,18 +883,18 @@ pub fn play(s: &Stream, start: f64, stop: &Stop, paused: &AtomicBool, on: impl F
     let mut out = child.stdout.take().unwrap();
     let err = BufReader::new(child.stderr.take().unwrap());
     let mut frames = 0u32;
-    let refused = thread::scope(|scope| {
-        let on = &on;
+    let (opened, refused) = thread::scope(|scope| {
         let log = scope.spawn(move || {
-            let mut refused = false;
+            let (mut opened, mut refused) = (false, false);
             for line in err.split(b'\n').map_while(Result::ok) {
                 let line = String::from_utf8_lossy(&line);
                 if let Some(d) = line.trim().strip_prefix("Duration: ").and_then(|d| seconds(d.split(',').next()?)) {
                     on(View::Length(d));
                 }
+                opened |= line.starts_with("Input #0");
                 refused |= line.contains("403 Forbidden") || line.contains("401 Unauthorized");
             }
-            refused
+            (opened, refused)
         });
         let mut begun = Instant::now();
         loop {
@@ -655,6 +911,7 @@ pub fn play(s: &Stream, start: f64, stop: &Stop, paused: &AtomicBool, on: impl F
                     break;
                 }
                 if paused.load(Ordering::Relaxed) && frames > 0 {
+                    *clock.lock().unwrap() = None;
                     thread::sleep(Duration::from_millis(30));
                     begun = Instant::now().checked_sub(due).unwrap_or(begun);
                 } else if let Some(wait) = due.checked_sub(begun.elapsed()).filter(|w| !w.is_zero()) {
@@ -670,19 +927,21 @@ pub fn play(s: &Stream, start: f64, stop: &Stop, paused: &AtomicBool, on: impl F
             if begun.elapsed() > due + Duration::from_millis(400) {
                 begun = Instant::now().checked_sub(due).unwrap_or(begun);
             }
-            on(View::Frame(frame, start + f64::from(frames) / VIEW_FPS));
+            let at = start + f64::from(frames) / VIEW_FPS;
+            on(View::Frame(frame, at));
+            *clock.lock().unwrap() = Some((at, begun + due));
             frames += 1;
         }
         drop(out);
         let _ = child.wait();
-        log.join().unwrap_or(false)
+        log.join().unwrap_or_default()
     });
     stop.ended(child.id());
     match frames {
         0 if stop.stopped() => Ok(()),
         0 if refused => Err("The site doesn’t allow a preview, but you may still be able to download the video.".into()),
         // Spolet helt til slutningen: der er ikke flere billeder, men det er ikke en fejl.
-        0 if start > 0.0 => Ok(()),
+        0 if start > 0.0 && opened => Ok(()),
         0 => Err("This video can’t be previewed, but you may still be able to download it.".into()),
         _ => Ok(()),
     }
@@ -721,6 +980,8 @@ pub struct Want {
     pub clip: Option<(f64, Option<f64>)>,
     /// Nøglen fra SUBTITLES.
     pub subs: String,
+    /// Skru op for videoer, der er lave fra siden.
+    pub louder: bool,
 }
 
 impl Want {
@@ -838,10 +1099,99 @@ pub fn download(target: &Target, folder: &Path, want: &Want, stop: &Stop, mut re
         Some(file) if ok => {
             let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let existed = already.iter().any(|l| l.contains(&name));
+            if want.louder && !existed {
+                louder(&file, stop, &mut report);
+            }
             State::Done { file, existed }
         }
         _ => State::Failed(explain(&errors)),
     }
+}
+
+// ------------------------------------------------------------------ lydstyrke
+
+/// Så høj skal lyden være (LUFS). Musik ligger typisk på -9 til -12, og mange opslag langt under.
+const LOUD: f64 = -11.0;
+
+/// Hvor mange dB der skal skrues op, ud fra lydstyrken og det højeste udsving. Høj lyd røres
+/// aldrig. En film med stort spænd får kun lidt, så eksplosionerne ikke bliver mast flade.
+fn boost(level: f64, peak: f64) -> Option<f64> {
+    let gain = (LOUD - level).min((-1.0 - peak).max(0.0) + 8.0).min(24.0);
+    (level > -55.0 && gain >= 1.5).then_some(gain)
+}
+
+/// Kører ffmpeg og melder, hvor mange sekunder den er nået. Giver det, den skrev.
+fn ffmpeg_run(c: &mut Command, stop: &Stop, mut at: impl FnMut(f64)) -> Option<String> {
+    let mut child = stop.spawn(c).ok()??;
+    let mut stderr = child.stderr.take()?;
+    let log = thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stderr.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
+    });
+    for line in BufReader::new(child.stdout.take()?).lines().map_while(Result::ok) {
+        if let Some(t) = line.strip_prefix("out_time=").and_then(seconds) {
+            at(t);
+        }
+    }
+    let ok = child.wait().is_ok_and(|s| s.success());
+    stop.ended(child.id());
+    let log = log.join().ok()?;
+    (ok && !stop.stopped()).then_some(log)
+}
+
+/// Lydstyrken (LUFS), det højeste udsving (dB) og længden af en fil.
+fn sound_level(file: &Path, stop: &Stop) -> Option<(f64, f64, f64)> {
+    let mut c = command(&ffmpeg()?);
+    c.args(["-hide_banner", "-nostats", "-progress", "pipe:1", "-i"]).arg(file);
+    c.args(["-map", "0:a:0", "-af", "ebur128=peak=sample:framelog=quiet", "-f", "null", "NUL"]);
+    let mut length = 0.0;
+    let log = ffmpeg_run(&mut c, stop, |t| length = t)?;
+    let end = log.rsplit("Summary:").next()?;
+    let number = |name: &str| end.lines().find_map(|l| l.trim().strip_prefix(name)?.split_whitespace().next()?.parse::<f64>().ok());
+    Some((number("I:")?, number("Peak:")?, length))
+}
+
+/// Skruer op for en fil, der er for lav. Billedet røres ikke. Går noget galt, eller trykkes der
+/// stop, bliver filen, som den var.
+fn louder(file: &Path, stop: &Stop, report: &mut impl FnMut(String, f32)) -> Option<()> {
+    let ext = file.extension()?.to_str()?.to_lowercase();
+    let codec: &[&str] = match ext.as_str() {
+        "mp3" => &["libmp3lame", "-q:a", "0"],
+        "mp4" | "m4a" | "mov" | "mkv" => &["aac", "-b:a", "256k"],
+        "webm" => &["libopus", "-b:a", "160k"],
+        "wav" => &["pcm_s16le"],
+        _ => return None,
+    };
+    report("Checking the sound level…".into(), 1.0);
+    let (level, peak, length) = sound_level(file, stop)?;
+    let gain = boost(level, peak)?;
+    let dir = std::env::temp_dir().join("VideoHunter");
+    std::fs::create_dir_all(&dir).ok()?;
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let new = dir.join(format!("louder-{}-{}.{ext}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+    let mut c = command(&ffmpeg()?);
+    c.args(["-v", "error", "-nostats", "-progress", "pipe:1", "-y", "-i"]).arg(file);
+    c.args(["-map", "0:v?", "-map", "0:a", "-map", "0:s?", "-c", "copy", "-c:a"]).args(codec);
+    // Begrænseren tager toppene, så det ikke skratter.
+    c.args(["-af", &format!("volume={gain:.1}dB:precision=double,alimiter=limit=0.89:level=false:attack=5:release=80")]).arg(&new);
+    let made = ffmpeg_run(&mut c, stop, |t| {
+        report(format!("Making the sound louder…  {:.0}%", (t / length.max(0.1)).clamp(0.0, 1.0) * 100.0), 1.0);
+    });
+    let done = made.and_then(|_| {
+        if std::fs::rename(&new, file).is_ok() {
+            return Some(());
+        }
+        // Et andet drev: læg den ved siden af først, så filen aldrig er halv.
+        let near = file.with_extension(format!("louder.{ext}"));
+        let moved = std::fs::copy(&new, &near).and_then(|_| std::fs::rename(&near, file));
+        if moved.is_err() {
+            let _ = std::fs::remove_file(&near);
+        }
+        moved.ok()
+    });
+    let _ = std::fs::remove_file(&new);
+    done
 }
 
 /// Samler billede og lyd, som hentes hver for sig, til én bjælke, der kun går fremad.
@@ -1005,6 +1355,29 @@ mod tests {
     }
 
     #[test]
+    fn soegningen_fortaeller_hvad_den_laver() {
+        let mut list = String::new();
+        let mut say = |l: &str| step(l, &mut list);
+        for (line, want) in [
+            ("[youtube] Extracting URL: https://www.youtube.com/watch?v=x", None),
+            ("[youtube] x: Downloading webpage\r\n", Some("Reading the page…")),
+            ("[youtube] x: Downloading tv samsung player API JSON", Some("Getting the video’s details…")),
+            ("[youtube] [jsc:deno] Solving JS challenges using deno", Some("Getting the video’s details…")),
+            ("[youtube] x: Downloading m3u8 information", Some("Checking which qualities there are…")),
+            ("[info] x: Downloading 1 format(s): 401+258", None),
+            ("[generic] plyr: Extracting information", Some("Looking for videos on the page…")),
+            ("null", None),
+            ("[download] Downloading playlist: Blender - Videos", Some("Reading “Blender - Videos”…")),
+            ("[youtube:tab] UCSM page 12: Downloading API JSON", Some("Reading “Blender - Videos”  ·  page 12")),
+            ("[youtube:tab] Playlist Blender - Videos: Downloading 1219 items of 1219", Some("Found 1219 videos in “Blender - Videos”. Making the list…")),
+            ("[download] Downloading item 7 of 1219", None),
+        ] {
+            assert_eq!(say(line).as_deref(), want, "{line}");
+        }
+        assert_eq!((host("https://www.dr.dk/tv/x"), host("http://127.0.0.1:8791/a")), ("dr.dk", "127.0.0.1:8791"));
+    }
+
+    #[test]
     fn tallene_er_rolige() {
         let (mut m, t) = (Meter::default(), Instant::now());
         let mut at = |ms: u64, s: &str| m.line(s, t + Duration::from_millis(ms)).unwrap().0;
@@ -1032,12 +1405,43 @@ mod tests {
     }
 
     #[test]
+    fn hvor_meget_der_skrues_op() {
+        assert!((boost(-17.2, -8.2).unwrap() - 6.2).abs() < 0.01); // lavt opslag: hele vejen op
+        assert!((boost(-30.4, -0.2).unwrap() - 8.0).abs() < 0.01); // film: kun lidt
+        assert_eq!((boost(-9.0, -0.1), boost(-12.0, -3.0), boost(-70.0, -60.0)), (None, None, None)); // høj, næsten høj og stille
+        assert_eq!(boost(-50.0, -40.0), Some(24.0));
+    }
+
+    #[test]
+    #[ignore]
+    fn net_lav_lyd_bliver_hoejere() {
+        let (base, out) = site("højere");
+        let (t, stop) = (Target::new(format!("{base}/lyd.mp4"), None), Stop::default());
+        for q in ["1080", "mp3", "m4a", "wav"] {
+            let mut said = Vec::new();
+            let make = |louder, folder: &str, said: &mut Vec<String>| {
+                let want = Want { quality: q.into(), louder, ..Default::default() };
+                let State::Done { file, existed: false } = download(&t, &out.join(folder), &want, &stop, |t, _| said.push(t)) else { panic!("{q}") };
+                file
+            };
+            let (before, after) = (make(false, "som den er", &mut Vec::new()), make(true, "op", &mut said));
+            let (a, b) = (sound_level(&before, &stop).unwrap(), sound_level(&after, &stop).unwrap());
+            println!("{q}: {:.1} -> {:.1} LUFS, top {:.1}", a.0, b.0, b.1);
+            assert!(a.0 < -18.0 && (b.0 - LOUD).abs() < 1.0 && b.1 < 0.0 && (a.2 - b.2).abs() < 0.15);
+            assert!(said.iter().any(|s| s.starts_with("Making the sound louder")));
+            let picture = |f: &Path| probe(f, "stream=codec_name,width,nb_frames").lines().filter(|l| l.contains("264")).map(String::from).collect::<Vec<_>>();
+            assert_eq!(picture(&before), picture(&after)); // samme billeder, intet mangler
+        }
+        assert_eq!(count(&out.join("op")), 4); // ingen rester
+    }
+
+    #[test]
     fn klip_og_undertekster() {
-        let w = Want { quality: "720".into(), clip: Some((65.0, Some(90.5))), subs: "both".into() };
+        let w = Want { quality: "720".into(), clip: Some((65.0, Some(90.5))), subs: "both".into(), louder: false };
         assert!(w.end().ends_with(" (1m05.0s-1m30.5s)"));
         let a = download_args(&Target::new("https://a.dk", None), Path::new("x"), &w);
         assert!(a.contains(&"*65.0-90.5".to_string()) && a.contains(&"--embed-subs".to_string()));
-        let a = download_args(&Target::new("https://a.dk", None), Path::new("x"), &Want { quality: "mp3".into(), clip: Some((5.0, None)), subs: "da".into() });
+        let a = download_args(&Target::new("https://a.dk", None), Path::new("x"), &Want { quality: "mp3".into(), clip: Some((5.0, None)), subs: "da".into(), louder: false });
         assert!(a.contains(&"*5.0-inf".to_string()) && !a.contains(&"--embed-subs".to_string()));
     }
 
@@ -1096,6 +1500,19 @@ mod tests {
     }
 
     #[test]
+    fn hele_opslaget_paa_x() {
+        let post = "https://x.com/a_b/status/123";
+        for link in ["/video/1", "/video/2", "/photo/1?s=20", ""] {
+            assert_eq!(links_in(&format!("{post}{link}")), [post]);
+        }
+        assert_eq!(links_in(&format!("{post}/video/1 {post}/video/2")), [post]); // samme opslag to gange
+        for same in ["https://x.com/a/status/123?s=20", "https://x.com/a", "https://www.x.com/status/video/1", "https://a.dk/status/123/video/1"] {
+            assert_eq!(links_in(same), [same]);
+        }
+        assert!(has_comments(post) && !has_comments("https://x.com/a") && !has_comments("https://a.dk/status/123"));
+    }
+
+    #[test]
     fn links() {
         assert!(is_link("https://a.dk/x") && !is_link("--exec calc") && !is_link("https://") && !is_link("https://a b"));
     }
@@ -1105,9 +1522,114 @@ mod tests {
         let f = |h: u32, v: &str| json!({"url": format!("https://v.example/{h}{v}"), "height": h, "vcodec": v, "protocol": "https"});
         let v = json!({"formats": [f(144, "avc1"), f(480, "none"), f(360, "avc1"), f(2160, "vp9"), json!({"url": "https://v.example/ukendt-lyd", "protocol": "https"})], "http_headers": {"Referer": "https://x.example/"}});
         let s = stream_of(&v).unwrap();
-        assert_eq!((s.url.as_str(), s.headers.len()), ("https://v.example/360avc1", 1));
+        assert_eq!((s.views[0].url.as_str(), s.views[0].headers.len()), ("https://v.example/360avc1", 1));
+        assert_eq!(s.sounds.len(), 2); // billedet kan selv have lyd, og der er et lydspor
         assert!(stream_of(&json!({"_type": "url", "url": "https://y.example/1"})).is_none());
         assert_eq!(seconds("00:01:11.26"), Some(71.26));
+    }
+
+    #[test]
+    fn preview_venter_ikke_paa_reklamer() {
+        let f = |id: &str, proto: &str, h: Option<u32>, wait: f64| {
+            let (v, a) = if h.is_some() { ("avc1", "none") } else { ("none", "mp4a") };
+            json!({"url": format!("https://v.example/{id}"), "height": h, "vcodec": v, "acodec": a, "protocol": proto, "available_at": unix() + wait, "abr": if h.is_some() { None } else { Some(128) }})
+        };
+        // Som YouTube: de almindelige filer afvises de første sekunder, men ikke de andre.
+        let mut dub = f("dansk", "https", None, -2.0);
+        dub["language_preference"] = json!(-10);
+        let v = json!({"formats": [f("480", "https", Some(480), 4.0), f("480m", "m3u8_native", Some(480), -2.0), f("720", "https", Some(720), -2.0), dub, f("lyd", "https", None, 4.0), f("lydm", "m3u8_native", None, -2.0)]});
+        let s = stream_of(&v).unwrap();
+        let urls = |l: &[Feed]| l.iter().map(|f| f.url[18..].to_string()).collect::<Vec<_>>();
+        assert_eq!((urls(&s.views), urls(&s.sounds)), (vec!["480m".into(), "480".into()], vec!["lydm".into(), "lyd".into()]));
+        // Er der kun den, der ikke er klar endnu, ventes der.
+        let s = stream_of(&json!({"formats": [f("480", "https", Some(480), 1.0)]})).unwrap();
+        let begun = Instant::now();
+        s.views[0].wait(|| false);
+        assert!((1.0..2.5).contains(&begun.elapsed().as_secs_f64()) && s.sounds.is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn net_preview_lyden_passer_til_billedet() {
+        use crate::sound::pretend::HEARD;
+        let (base, _) = site("lyd");
+        // Et hvidt billede og en tone begynder begge ved 4 sekunder. Den første adresse virker ikke.
+        let feed = |n: &str| Feed { url: format!("{base}/{n}.mp4"), headers: vec![], cookies: String::new(), ready: 0.0 };
+        let both = || vec![feed("findesikke"), feed("synk")];
+        let s = Stream { views: both(), sounds: both() };
+        let (stop, sound, paused) = (Stop::default(), AtomicBool::new(true), AtomicBool::new(false));
+        HEARD.lock().unwrap().clear();
+        let white = Mutex::new(None);
+        let resumed = Mutex::new(None);
+        let r = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(1400));
+                paused.store(true, Ordering::Relaxed); // en pause må ikke skille dem ad
+                thread::sleep(Duration::from_millis(700));
+                paused.store(false, Ordering::Relaxed);
+                *resumed.lock().unwrap() = Some(Instant::now());
+            });
+            play(&s, 2.0, &stop, &paused, &sound, |v| if let View::Frame(f, at) = v {
+                if f[(180 * 640 + 320) * 4] > 200 {
+                    white.lock().unwrap().get_or_insert_with(Instant::now);
+                }
+                if at > 5.0 {
+                    sound.store(false, Ordering::Relaxed);
+                }
+            })
+        });
+        assert!(r.is_ok(), "{r:?}");
+        let heard = HEARD.lock().unwrap();
+        let tone = heard.iter().find(|h| h.1 > 1000).expect("lyd").0;
+        let white = white.lock().unwrap().unwrap();
+        let apart = tone.saturating_duration_since(white).max(white.saturating_duration_since(tone));
+        println!("lyd og billede: {} ms fra hinanden", apart.as_millis());
+        assert!(apart < Duration::from_millis(90) && resumed.lock().unwrap().is_some_and(|t| t < white));
+        // Slukket: resten er stilhed.
+        assert!(heard.len() > 100 && heard[heard.len() - 20..].iter().all(|h| h.1 == 0));
+    }
+
+    /// VH_LINKS som "antal=link". Viser, hvad der findes, og at hver video kan slås op for sig.
+    #[test]
+    #[ignore]
+    fn link_rigtige_opslag() {
+        for (want, link) in std::env::var("VH_LINKS").unwrap().split_whitespace().map(|w| w.split_once('=').unwrap()) {
+            let (stop, links) = (Stop::default(), links_in(link));
+            let l = lookup(&links[0], &stop, &Watch::default()).unwrap().unwrap();
+            println!("{link}: {:?}", l.videos.iter().map(|v| (v.duration, v.target.item, v.height)).collect::<Vec<_>>());
+            assert_eq!(l.videos.len().to_string(), want);
+            let own: HashSet<String> = l.videos.iter().map(|v| resolve(&v.target, &stop).unwrap().unwrap().views[0].url.clone()).collect();
+            assert_eq!(own.len(), l.videos.len());
+        }
+    }
+
+    /// VH_LINKS: links til rigtige videoer. Springes over i den almindelige kørsel.
+    #[test]
+    #[ignore]
+    fn link_rigtige_preview_med_lyd() {
+        use crate::sound::pretend::HEARD;
+        for url in std::env::var("VH_LINKS").unwrap().split_whitespace() {
+            let (stop, begun) = (Stop::default(), Instant::now());
+            let s = resolve(&Target::new(url, None), &stop).unwrap().unwrap();
+            let found = begun.elapsed().as_secs_f64();
+            HEARD.lock().unwrap().clear();
+            let first = Mutex::new(None);
+            let r = play(&s, 0.0, &stop, &AtomicBool::new(false), &AtomicBool::new(true), |v| match v {
+                View::Frame(_, at) => {
+                    first.lock().unwrap().get_or_insert_with(|| begun.elapsed().as_secs_f64());
+                    if at > 6.0 {
+                        let stop = stop.clone();
+                        thread::spawn(move || stop.stop());
+                    }
+                }
+                View::Silent => println!("ingen lyd"),
+                View::Length(_) => {}
+            });
+            let heard = HEARD.lock().unwrap();
+            let loud = heard.iter().filter(|h| h.1 > 300).count();
+            println!("{url}: fundet {found:.1} s, billede {:.1?} s, {} stykker lyd, {loud} kan høres, {r:?}", first.lock().unwrap(), heard.len());
+            assert!(r.is_ok() && first.lock().unwrap().is_some() && loud > 20);
+        }
     }
 
     #[test]
@@ -1120,9 +1642,10 @@ mod tests {
         let s = resolve(&video.target, &stop).unwrap().unwrap(); // samme vej som i en spilleliste
         let run = |start: f64, stop: &Stop, paused: bool| {
             let (seen, len) = (Mutex::new(Vec::new()), Mutex::new(0.0));
-            let r = play(&s, start, stop, &AtomicBool::new(paused), |v| match v {
+            let r = play(&s, start, stop, &AtomicBool::new(paused), &AtomicBool::new(false), |v| match v {
                 View::Frame(f, t) => seen.lock().unwrap().push((t, f.iter().any(|b| *b > 60 && *b < 255))),
                 View::Length(l) => *len.lock().unwrap() = l,
+                View::Silent => panic!("videoen har lyd"),
             });
             (r, seen.into_inner().unwrap(), len.into_inner().unwrap())
         };
@@ -1139,8 +1662,8 @@ mod tests {
         let (r, seen, _) = run(0.0, &s2, true);
         assert!(r.is_ok() && seen.len() == 1, "pause viser kun det første billede: {}", seen.len());
 
-        let gone = Stream { url: format!("{base}/findesikke.mp4"), headers: vec![], cookies: String::new() };
-        assert!(play(&gone, 0.0, &Stop::default(), &AtomicBool::new(false), |_| {}).is_err());
+        let gone = Stream { views: vec![Feed { url: format!("{base}/findesikke.mp4"), headers: vec![], cookies: String::new(), ready: 0.0 }], sounds: vec![] };
+        assert!(play(&gone, 0.0, &Stop::default(), &AtomicBool::new(false), &AtomicBool::new(false), |_| {}).is_err());
     }
 
     // Resten kræver en lokal testside: VH_TEST=http://127.0.0.1:port VH_OUT=mappe
@@ -1247,7 +1770,7 @@ mod tests {
             let s = v.stream.as_ref().expect("preview");
             let n = AtomicUsize::new(0);
             let done = Stop::default();
-            let r = play(s, 0.0, &done, &AtomicBool::new(false), |v| if let View::Frame(..) = v && n.fetch_add(1, Ordering::Relaxed) == 5 { let d = done.clone(); thread::spawn(move || d.stop()); });
+            let r = play(s, 0.0, &done, &AtomicBool::new(false), &AtomicBool::new(false), |v| if let View::Frame(..) = v && n.fetch_add(1, Ordering::Relaxed) == 5 { let d = done.clone(); thread::spawn(move || d.stop()); });
             assert!(r.is_ok() && n.load(Ordering::Relaxed) > 5, "preview: {r:?}");
             assert_eq!(picture(v, &base).map(|b| b.len()), Some(160 * 90 * 4));
             let State::Done { file, existed: false } = get(&v.target, &out, "720") else { panic!("{:?}", get(&v.target, &out, "720")) };
@@ -1271,6 +1794,34 @@ mod tests {
     fn net_browser_flere_videoer() {
         let l = hard("script.html", "script", false);
         assert_eq!(l.videos.iter().map(|v| v.title.as_str()).collect::<Vec<_>>(), ["Script (1)", "Script (2)"]);
+    }
+
+    /// VH_LINKS: et opslag på X. Åbner et almindeligt browservindue i 20 sekunder, uden login.
+    #[test]
+    #[ignore]
+    fn link_rigtige_kommentarer_synligt() {
+        let (stop, watch) = (Stop::default(), Arc::new(Watch::default()));
+        let w = watch.clone();
+        thread::spawn(move || {
+            for i in 0..20 {
+                thread::sleep(Duration::from_secs(1));
+                println!("{i}: {} fundet", w.found.load(Ordering::Relaxed));
+            }
+            w.finish.store(true, Ordering::Relaxed);
+        });
+        let l = browse(&std::env::var("VH_LINKS").unwrap(), &stop, &watch, true).unwrap().unwrap();
+        println!("{:#?}", l.videos.iter().map(|v| (&v.title, v.duration, &v.target.url)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    #[ignore]
+    fn net_browser_videoer_i_kommentarer() {
+        // En side bygget som X: to svar med video, ét uden, og den samme video citeret igen.
+        let l = hard("opslag.html", "kommentarer", false);
+        let mut names: Vec<_> = l.videos.iter().map(|v| v.title.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Anna svarer (1)", "Bo svarer (1)"]);
+        assert!(l.videos.iter().all(|v| v.target.url.contains("/status/")));
     }
 
     #[test]

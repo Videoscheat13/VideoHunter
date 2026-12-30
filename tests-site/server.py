@@ -8,6 +8,7 @@ for name, v, d in (("a", "testsrc2", 8), ("b", "smptebars", 14), ("lyd", "testsr
 for n, v in (("a.jpg", "testsrc2"), ("b.jpg", "smptebars"), ("billede.jpg", "testsrc")):
     ff("-f", "lavfi", "-i", f"{v}=s=640x360", "-frames:v", "1", n)
 ff(*src("testsrc2", 6), "-map", "0:v", "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-s:v:0", "1280x720", "-s:v:1", "640x360", "-adaptation_sets", "id=0,streams=v id=1,streams=a", "-f", "dash", "dash.mpd")
+ff("-f", "lavfi", "-i", "color=black:s=640x360:r=24:d=8", "-f", "lavfi", "-i", "sine=d=8", "-vf", "drawbox=t=fill:color=white:enable='gte(t,4)'", "-af", "volume=0:enable='lt(t,4)'", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", "synk.mp4")
 vid = lambda n: f"<video src='{n}.mp4' poster='{n}.jpg'></video>"
 (site / "album.html").write_text("<title>Ferie på Bornholm</title>" + vid("a") * 2 + vid("b") * 2, encoding="utf-8")
 import shutil
@@ -16,7 +17,11 @@ for i in range(10):
     ff("-f", "lavfi", "-i", f"testsrc2=s=640x360,hue=h={i * 36}", "-frames:v", "1", f"v{i}.jpg")
 (site / "ti.html").write_text("<title>Ferie på Bornholm</title>" + "".join(vid(f"v{i}") for i in range(10)), encoding="utf-8")
 (site / "en.html").write_text("<title>Kun en video</title>" + vid("b"), encoding="utf-8")
+for who, n, v in (("anna", 11, "a"), ("bo", 12, "b"), ("carl", 13, None)):
+    d = site / who / "status" / str(n); d.mkdir(parents=True, exist_ok=True)
+    (d / "index.html").write_text(f"<meta charset=utf-8><title>{who.capitalize()} svarer</title>" + (vid("/" + v) if v else "Ingen video"), encoding="utf-8")
 b64 = lambda t: __import__("base64").b64encode(t.encode()).decode()
+(site / "opslag.html").write_text("<meta charset=utf-8><title>Opslag</title><body><script>document.body.innerHTML=atob('" + b64("".join(f"<article><a href='/{who}/status/{n}'>{who}</a><a href='/{who}/status/{n}/video/1'>x</a>{vid('/' + v) if v else 'tekst'}</article>" for who, n, v in (("anna", 11, "a"), ("bo", 12, "b"), ("carl", 13, None)))) + "')</script>", encoding="utf-8")
 lk = site / "laas"; lk.mkdir(exist_ok=True)
 ff(*src("testsrc2", 8), "-map", "0:v", "-map", "1:a", "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast", "-g", "50", "-c:a", "aac", "-s:v:0", "1280x720", "-s:v:1", "640x360", "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod", "-var_stream_map", "v:0,a:0 v:1,a:1", "-master_pl_name", "m.m3u8", "-hls_segment_filename", "laas/s%v_%d.ts", "laas/v%v.m3u8")
 for n in "ab": shutil.copy(site / f"{n}.mp4", lk / f"{n}.mp4")

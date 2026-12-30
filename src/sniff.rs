@@ -54,6 +54,8 @@ pub struct Page {
     pub media: Vec<Media>,
     /// Kendte afspillere fra andre sider (YouTube, Vimeo ...), som yt-dlp selv kan slå op.
     pub embeds: Vec<String>,
+    /// Opslag og svar på X, der har en video.
+    pub posts: Vec<String>,
     pub cookies: Vec<Cookie>,
 }
 
@@ -151,6 +153,11 @@ fn join(base: &str, link: &str) -> String {
         }
     }
     format!("{scheme}://{host}/{}{query}", dirs.join("/"))
+}
+
+/// Svaret, hvor X sender opslaget og kommentarerne til siden.
+fn is_talk(url: &str) -> bool {
+    url.contains("/graphql/") && path_of(url).ends_with("/tweetdetail")
 }
 
 fn is_embed(url: &str) -> bool {
@@ -283,13 +290,48 @@ if(S.n>2&&S.n<9&&!vids.some(v=>!v.paused&&v.readyState>1)){
 const q='.vjs-big-play-button,.jw-icon-display,.jw-display-icon-container,.plyr__control--overlaid,.ytp-large-play-button,.fp-play,.mejs__overlay-button,[data-plyr="play"],button[aria-label*="play" i],[role=button][aria-label*="play" i],button[title*="play" i],[class*="play-button" i],[class*="playbutton" i],[class*="play_button" i],[class*="btn-play" i],[class*="play-btn" i],[class*="big-play" i],[id*="play-button" i],[id*="playbutton" i],button[class*="play" i]';
 const e=[...document.querySelectorAll(q)].find(e=>{const l=e.closest('a[href]');return !S.hit.has(e)&&e.offsetWidth>8&&e.offsetHeight>8&&!(l&&/^https?:/.test(l.href)&&l.href.split('#')[0]!==location.href.split('#')[0])});
 if(e){S.hit.add(e);e.click()}}}
+const [posts,addPost]=list();
+if(ONX)document.querySelectorAll('article').forEach(a=>{if(a.querySelector('video,[data-testid="videoPlayer"],img[src*="video_thumb"]'))
+a.querySelectorAll('a[href*="/status/"]').forEach(l=>{const m=new URL(l.href,location.href);const p=m.pathname.match(/^\/\w+\/status\/\d+/);if(p&&m.origin===location.origin)addPost(m.origin+p[0])})});
 const og=document.querySelector('meta[property="og:title"]');
-return JSON.stringify({top:window===window.top,url:location.href,title:(og&&og.content)||document.title||'',sure,maybe,frames})})()"#;
+return JSON.stringify({top:window===window.top,url:location.href,title:(og&&og.content)||document.title||'',sure,maybe,frames,posts})})()"#;
+
+/// Nummeret på et opslag på X.
+pub fn post_id(link: &str) -> Option<&str> {
+    let rest = link.split_once("/status/")?.1;
+    let id = &rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())];
+    (!id.is_empty()).then_some(id)
+}
+
+/// Læser den samtale, X selv sender til siden: numrene på de svar, der har en video, og på de
+/// opslag, der ikke hører til samtalen (reklamer og forslag).
+fn talk(body: &Value, main: &str) -> (Vec<String>, Vec<String>) {
+    fn walk<'a>(v: &'a Value, all: &mut Vec<(&'a str, &'a str, bool)>) {
+        match v {
+            Value::Object(o) => {
+                if let (Some(id), Some(of)) = (v["id_str"].as_str(), v["conversation_id_str"].as_str()) {
+                    let media = v["extended_entities"]["media"].as_array();
+                    let video = media.into_iter().flatten().any(|m| matches!(m["type"].as_str(), Some("video" | "animated_gif")));
+                    all.push((id, of, video));
+                }
+                o.values().for_each(|v| walk(v, all));
+            }
+            Value::Array(a) => a.iter().for_each(|v| walk(v, all)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    walk(body, &mut all);
+    let ours = all.iter().find(|t| t.0 == main).map_or(main, |t| t.1);
+    let ids = |keep: &dyn Fn(&(&str, &str, bool)) -> bool| all.iter().filter(|t| keep(t)).map(|t| t.0.to_string()).collect();
+    (ids(&|t| t.1 == ours && t.2), ids(&|t| t.1 != ours))
+}
 
 /// Åbner siden og samler det, den afspiller. `show`: i et synligt vindue, hvor brugeren selv
 /// logger ind og trykker play. `Ok(None)`: stoppet.
 pub fn visit(url: &str, stop: &Stop, watch: &Watch, show: bool) -> Result<Option<Page>, String> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
+    watch.found.store(0, Ordering::Relaxed);
     let exe = browser().ok_or("Chrome or Edge is needed for this page, but neither was found.")?;
     let home = temp().join(format!("browser-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&home);
@@ -389,6 +431,8 @@ struct Session<'a> {
     newest: Instant,
     seen: HashSet<String>,
     maybe: Vec<Media>,
+    /// Opslag på X, der ikke hører til samtalen.
+    strangers: HashSet<String>,
     page: Page,
     error: Option<String>,
 }
@@ -397,7 +441,7 @@ impl<'a> Session<'a> {
     fn new(s: Socket, link: &'a str, watch: &'a Watch, show: bool) -> Self {
         Self {
             s, link, watch, show, main: None, contexts: vec![], sent: HashMap::new(), navigate: 0, cookies_id: 0, lists: HashMap::new(), bodies: HashMap::new(), parts: HashSet::new(), loaded: None,
-            newest: Instant::now(), seen: HashSet::new(), maybe: vec![], page: Page { url: link.into(), ..Default::default() }, error: None,
+            newest: Instant::now(), seen: HashSet::new(), maybe: vec![], strangers: HashSet::new(), page: Page { url: link.into(), ..Default::default() }, error: None,
         }
     }
 
@@ -418,7 +462,9 @@ impl<'a> Session<'a> {
             }
             if probed.elapsed() > Duration::from_millis(900) {
                 probed = Instant::now();
-                let code = PROBE.replace("AUTO", if self.show { "false" } else { "true" });
+                self.tell();
+                let on_x = if cfg!(test) { "true" } else { r"/^(mobile\.)?(x|twitter)\.com$/.test(location.hostname)" };
+                let code = PROBE.replace("AUTO", if self.show { "false" } else { "true" }).replace("ONX", on_x);
                 for (session, id) in self.contexts.clone() {
                     self.s.send(Some(&session), "Runtime.evaluate", json!({"expression": code, "contextId": id, "returnByValue": true, "userGesture": !self.show}));
                 }
@@ -434,18 +480,29 @@ impl<'a> Session<'a> {
         if let Some(e) = self.error {
             return Err(e);
         }
-        if self.page.media.is_empty() && self.page.embeds.is_empty() {
+        if self.page.media.is_empty() && self.page.embeds.is_empty() && self.page.posts.is_empty() {
             self.page.media = self.maybe;
         }
         self.page.media.retain(|m| !self.parts.contains(&m.url));
+        self.page.posts.retain(|p| post_id(p).is_some_and(|id| !self.strangers.contains(id)));
         Ok(self.page)
+    }
+
+    /// Fortæller, hvor langt den skjulte browser er.
+    fn tell(&self) {
+        self.watch.say(&match (self.loaded, self.watch.found.load(Ordering::Relaxed)) {
+            (None, 0) => format!("Opening {} in a hidden browser…", engine::host(self.link)),
+            (Some(_), 0) => "The page is open. Waiting for a video to start…".into(),
+            (_, 1) => "Found 1 video. Checking for more…".into(),
+            (_, n) => format!("Found {n} videos. Checking for more…"),
+        });
     }
 
     fn finished(&self, begun: Instant) -> bool {
         if self.show {
             return self.watch.finish.load(Ordering::Relaxed);
         }
-        let any = !self.page.media.is_empty() || !self.page.embeds.is_empty();
+        let any = !self.page.media.is_empty() || !self.page.embeds.is_empty() || !self.page.posts.is_empty();
         let since = self.loaded.map_or(Duration::ZERO, |l| l.elapsed());
         let quiet = self.newest.elapsed() > Duration::from_millis(3500);
         (any && quiet && (since > Duration::from_secs(4) || begun.elapsed() > Duration::from_secs(12)))
@@ -482,6 +539,9 @@ impl<'a> Session<'a> {
             "Network.responseReceived" => {
                 let r = &p["response"];
                 let (Some(url), mime) = (r["url"].as_str(), r["mimeType"].as_str().unwrap_or("")) else { return };
+                if is_talk(url) {
+                    self.lists.insert(format!("{session}{}", p["requestId"].as_str().unwrap_or("")), url.into());
+                }
                 if r["status"].as_u64().unwrap_or(0) < 400
                     && let Some(k) = kind(url, mime, p["type"].as_str().unwrap_or(""))
                 {
@@ -541,7 +601,11 @@ impl<'a> Session<'a> {
         } else if let Some(url) = self.bodies.remove(&id) {
             let body = r["body"].as_str().unwrap_or("");
             let body = if r["base64Encoded"] == true { unbase64(body) } else { body.into() };
-            self.parts.extend(parts_of(&url, &body));
+            if is_talk(&url) {
+                self.talked(&body);
+            } else {
+                self.parts.extend(parts_of(&url, &body));
+            }
             self.count();
         } else if id == self.cookies_id {
             if let Some(all) = r["cookies"].as_array() {
@@ -553,6 +617,24 @@ impl<'a> Session<'a> {
             }
         } else if let Some(v) = r["result"]["value"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
             self.probed(&v, m["sessionId"].as_str());
+        }
+    }
+
+    /// X har hentet en side af samtalen.
+    fn talked(&mut self, body: &str) {
+        let Some(main) = post_id(&self.page.url).or(post_id(self.link)).map(String::from) else { return };
+        let (videos, others) = talk(&serde_json::from_str(body).unwrap_or_default(), &main);
+        self.strangers.extend(others);
+        for id in videos {
+            self.post(&format!("https://x.com/i/status/{id}"));
+        }
+    }
+
+    fn post(&mut self, link: &str) {
+        let Some(id) = post_id(link) else { return };
+        if self.page.posts.len() < 60 && self.seen.insert(format!("post {id}")) {
+            self.page.posts.push(link.into());
+            self.news();
         }
     }
 
@@ -569,6 +651,9 @@ impl<'a> Session<'a> {
         }
         for u in links("maybe") {
             self.add(&u, from.clone(), Kind::Maybe);
+        }
+        for u in links("posts") {
+            self.post(&u);
         }
         for u in links("frames").into_iter().filter(|u| is_embed(u)) {
             if self.page.embeds.len() < 20 && self.seen.insert(u.clone()) {
@@ -595,8 +680,9 @@ impl<'a> Session<'a> {
 
     /// Det, brugeren får at vide undervejs: hele videoer, ikke deres kvaliteter.
     fn count(&self) {
+        let posts = self.page.posts.iter().filter(|p| post_id(p).is_some_and(|id| !self.strangers.contains(id))).count();
         let whole = self.page.media.iter().filter(|m| !self.parts.contains(&m.url)).count();
-        self.watch.found.store(whole + self.page.embeds.len(), Ordering::Relaxed);
+        self.watch.found.store(if posts > 0 { posts } else { whole + self.page.embeds.len() }, Ordering::Relaxed);
     }
 }
 
@@ -622,6 +708,18 @@ mod tests {
         let want = ["https://a.example/f/sub/a.m3u8", "https://a.example/f/g/v0.m3u8?s=1", "https://a.example/x/v1.m3u8", "https://b.example/v2.m3u8?e=a/b"];
         assert_eq!(parts_of("https://a.example/f/g/m.m3u8?t=x/y", top), want);
         assert!(parts_of("https://a.example/v0.m3u8", "#EXTM3U\n#EXTINF:2,\n1.ts\n").is_empty());
+    }
+
+    #[test]
+    fn samtalen_paa_x() {
+        let tweet = |id: &str, of: &str, kind: &str| json!({"rest_id": id, "legacy": {"id_str": id, "conversation_id_str": of, "extended_entities": {"media": [{"type": kind}]}}});
+        let body = json!({"data": {"entries": [
+            {"a": tweet("1", "1", "video")}, {"b": [tweet("2", "1", "photo"), tweet("3", "1", "video")]}, {"c": tweet("4", "1", "animated_gif")},
+            {"reklame": tweet("9", "9", "video")}, {"legacy": {"id_str": "5", "conversation_id_str": "1"}}]}});
+        assert_eq!(talk(&body, "1"), (vec!["1".into(), "3".into(), "4".into()], vec!["9".to_string()]));
+        assert_eq!(talk(&body, "3").0.len(), 3); // også når linket er til et af svarene
+        assert_eq!((post_id("https://x.com/a/status/12?s=20"), post_id("https://x.com/a/status/"), post_id("https://x.com/a")), (Some("12"), None, None));
+        assert!(is_talk("https://x.com/i/api/graphql/aBc/TweetDetail?variables=1") && !is_talk("https://x.com/i/api/graphql/aBc/Likes?x=/TweetDetail"));
     }
 
     #[test]

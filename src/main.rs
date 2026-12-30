@@ -8,6 +8,7 @@ mod icon;
 mod link;
 mod renew;
 mod sniff;
+mod sound;
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke, Vec2};
 use engine::{Found, Lookup, Progress, State, Stop, Stream, Target, View, Want};
@@ -20,7 +21,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------ udseende
 
@@ -216,6 +217,19 @@ fn seek_bar(ui: &mut egui::Ui, part: f32, on: bool, cut: Option<(f32, f32)>) -> 
     (r.on_hover_cursor(egui::CursorIcon::PointingHand), at)
 }
 
+/// Et lille rundt kryds, der tømmer et felt.
+fn round_cross(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Remove the link"));
+    let (hot, at) = (r.hovered() || r.has_focus(), rect.center());
+    ui.painter().circle_filled(at, 11.0, if hot { ACCENT } else { BTN_HOVER });
+    let line = Stroke::new(1.7, if hot { ON_ACCENT } else { DIM });
+    for d in [Vec2::splat(3.6), Vec2::new(3.6, -3.6)] {
+        ui.painter().line_segment([at - d, at + d], line);
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// En kontakt med en forklaring ved siden af. Hele linjen kan trykkes på.
 fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
     let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), egui::Sense::click());
@@ -361,6 +375,10 @@ struct Settings {
     subs: String,
     history: bool,
     auto_update: bool,
+    /// Skru op for lave videoer.
+    louder: bool,
+    /// Lyd i preview.
+    sound: bool,
 }
 
 impl Settings {
@@ -377,10 +395,12 @@ impl Settings {
             subs: v["subtitles"].as_str().unwrap_or("off").into(),
             history: v["history"].as_bool().unwrap_or(true),
             auto_update: v["auto_update"].as_bool().unwrap_or(true),
+            louder: v["louder"].as_bool().unwrap_or(true),
+            sound: v["preview_sound"].as_bool().unwrap_or(false),
         }
     }
     fn save(&self) {
-        let v = serde_json::json!({"folder": self.folder, "quality": self.quality, "auto_paste": self.auto_paste, "subtitles": self.subs, "history": self.history, "auto_update": self.auto_update});
+        let v = serde_json::json!({"folder": self.folder, "quality": self.quality, "auto_paste": self.auto_paste, "subtitles": self.subs, "history": self.history, "auto_update": self.auto_update, "louder": self.louder, "preview_sound": self.sound});
         let file = Self::file();
         let _ = std::fs::create_dir_all(file.parent().unwrap());
         let _ = std::fs::write(file, format!("{v:#}"));
@@ -408,6 +428,43 @@ impl Thumb {
     }
 }
 
+/// Et billede, der skal hentes, når det kan ses.
+#[derive(Clone)]
+struct Pic {
+    found: Found,
+    page: String,
+    data: Arc<Mutex<Option<Vec<u8>>>>,
+    short: Arc<Mutex<Option<f64>>>,
+    begun: Arc<AtomicBool>,
+}
+
+/// De billeder, der kan ses lige nu og mangler. Skiftes ud, hver gang vinduet tegnes, så en lang
+/// liste ikke henter hundredvis af billeder, som ingen ser på.
+type Wall = Arc<(Mutex<VecDeque<Pic>>, Condvar)>;
+
+fn painter(wall: Wall, ctx: egui::Context) {
+    loop {
+        let pic = {
+            let mut w = wall.0.lock().unwrap();
+            loop {
+                match w.pop_front() {
+                    Some(p) => break p,
+                    None => w = wall.1.wait(w).unwrap(),
+                }
+            }
+        };
+        if pic.begun.swap(true, Ordering::Relaxed) {
+            continue;
+        }
+        let picture = engine::picture(&pic.found, &pic.page);
+        *pic.data.lock().unwrap() = picture;
+        ctx.request_repaint();
+        let real = engine::shorter(&pic.found);
+        *pic.short.lock().unwrap() = real;
+        ctx.request_repaint();
+    }
+}
+
 struct Choice {
     found: Found,
     /// Siden, videoen blev fundet på.
@@ -416,6 +473,7 @@ struct Choice {
     thumb: Thumb,
     /// Den rigtige længde, når siden kun giver en smagsprøve.
     short: Arc<Mutex<Option<f64>>>,
+    pic: Pic,
     /// Hentningen, når der er trykket hent.
     job: Option<Arc<Mutex<Progress>>>,
 }
@@ -438,6 +496,8 @@ struct Screen {
     length: Option<f64>,
     error: Option<String>,
     ended: bool,
+    /// Videoen har ingen lyd.
+    silent: bool,
 }
 
 /// En video, der vises, før den hentes.
@@ -446,6 +506,7 @@ struct Preview {
     at: usize,
     screen: Arc<Mutex<Screen>>,
     paused: Arc<AtomicBool>,
+    sound: Arc<AtomicBool>,
     stop: Stop,
     /// Adressen, når den først er slået op, så spoling ikke skal slå den op igen.
     stream: Arc<Mutex<Option<Stream>>>,
@@ -458,11 +519,12 @@ struct Preview {
 }
 
 impl Preview {
-    fn new(ctx: &egui::Context, at: usize, found: &Found) -> Self {
+    fn new(ctx: &egui::Context, at: usize, found: &Found, sound: bool) -> Self {
         let mut p = Self {
             at,
             screen: Arc::default(),
             paused: Arc::default(),
+            sound: Arc::new(AtomicBool::new(sound)),
             stop: Stop::default(),
             stream: Arc::new(Mutex::new(found.stream.clone())),
             tex: None,
@@ -481,26 +543,34 @@ impl Preview {
         self.stop = Stop::default();
         self.screen = Arc::new(Mutex::new(Screen { pos: from, length, ..Default::default() }));
         let (screen, paused, stop, stream) = (self.screen.clone(), self.paused.clone(), self.stop.clone(), self.stream.clone());
-        let (ctx, target) = (ctx.clone(), found.target.clone());
+        let (ctx, target, sound) = (ctx.clone(), found.target.clone(), self.sound.clone());
         thread::spawn(move || {
-            let known = stream.lock().unwrap().clone();
-            let source = match known {
-                Some(s) => Ok(Some(s)),
-                None => engine::resolve(&target, &stop),
-            };
-            let r = source.and_then(|s| {
-                let Some(s) = s else { return Ok(()) };
-                *stream.lock().unwrap() = Some(s.clone());
-                engine::play(&s, from, &stop, &paused, |v| {
-                    let mut sc = screen.lock().unwrap();
-                    match v {
-                        View::Frame(f, t) => (sc.frame, sc.pos) = (Some(f), t),
-                        View::Length(l) => sc.length = Some(l),
-                    }
-                    drop(sc);
-                    ctx.request_repaint();
-                })
-            });
+            let mut r = Ok(());
+            // Adresserne holder kun en tid, så går det galt, slås videoen op igen, før der gives op.
+            for again in [false, true] {
+                let known = stream.lock().unwrap().clone().filter(|_| !again);
+                let source = match known {
+                    Some(s) => Ok(Some(s)),
+                    None => engine::resolve(&target, &stop),
+                };
+                r = source.and_then(|s| {
+                    let Some(s) = s else { return Ok(()) };
+                    *stream.lock().unwrap() = Some(s.clone());
+                    engine::play(&s, from, &stop, &paused, &sound, |v| {
+                        let mut sc = screen.lock().unwrap();
+                        match v {
+                            View::Frame(f, t) => (sc.frame, sc.pos) = (Some(f), t),
+                            View::Length(l) => sc.length = Some(l),
+                            View::Silent => sc.silent = true,
+                        }
+                        drop(sc);
+                        ctx.request_repaint();
+                    })
+                });
+                if r.is_ok() || stop.stopped() {
+                    break;
+                }
+            }
             let mut sc = screen.lock().unwrap();
             sc.ended = true;
             sc.error = r.err();
@@ -531,6 +601,9 @@ struct Job {
     folder: PathBuf,
     want: Want,
     thumb: Thumb,
+    pic: Pic,
+    /// Rækkens højde, sidst den blev tegnet.
+    tall: f32,
     progress: Arc<Mutex<Progress>>,
     stop: Stop,
 }
@@ -690,6 +763,7 @@ struct Search {
     /// (link, forklaring) for dem, der ikke gav noget.
     failed: Vec<(String, String)>,
     watch: Arc<Watch>,
+    begun: Instant,
     /// Foregår i et browservindue, hvor brugeren selv trykker play.
     shown: bool,
     stop: Stop,
@@ -716,6 +790,9 @@ struct App {
     /// De videoer på siden, der kan vælges imellem.
     choices: Vec<Choice>,
     duplicates: usize,
+    /// Ord, som titlerne i listen skal indeholde.
+    filter: String,
+    wall: Wall,
     preview: Option<Preview>,
     jobs: Vec<Job>,
     queue: Queue,
@@ -791,6 +868,11 @@ impl App {
         // Én arbejder: der hentes én video ad gangen, og resten venter i kø.
         let (q, h, redraw) = (queue.clone(), history.clone(), ctx.clone());
         thread::spawn(move || worker(q, h, redraw));
+        let wall = Wall::default();
+        for _ in 0..3 {
+            let (w, redraw) = (wall.clone(), ctx.clone());
+            thread::spawn(move || painter(w, redraw));
+        }
         let version = Arc::new(Mutex::new(None));
         let (v, redraw) = (version.clone(), ctx.clone());
         thread::spawn(move || {
@@ -814,6 +896,8 @@ impl App {
             button_error: None,
             choices: Vec::new(),
             duplicates: 0,
+            filter: String::new(),
+            wall,
             preview: None,
             jobs: Vec::new(),
             queue,
@@ -853,8 +937,9 @@ impl App {
     /// Søger på ét link ad gangen og lægger det, der findes, til listen.
     fn search_for(&mut self, ctx: &egui::Context, links: Vec<String>, shown: bool) {
         self.message = None;
+        self.filter.clear();
         self.looked = if links.len() == 1 { links[0].clone() } else { String::new() };
-        let s = Search { links: links.len(), at: Arc::default(), failed: vec![], watch: Arc::default(), shown, stop: Stop::default(), answers: Arc::default() };
+        let s = Search { links: links.len(), at: Arc::default(), failed: vec![], watch: Arc::default(), begun: Instant::now(), shown, stop: Stop::default(), answers: Arc::default() };
         let (stop, answers, watch, at, ctx) = (s.stop.clone(), s.answers.clone(), s.watch.clone(), s.at.clone(), ctx.clone());
         thread::spawn(move || {
             for (i, url) in links.into_iter().enumerate() {
@@ -909,45 +994,34 @@ impl App {
             };
         }
         for (page, l) in fresh {
-            self.add(ctx, page, l);
+            self.add(page, l);
         }
     }
 
-    fn add(&mut self, ctx: &egui::Context, page: String, l: Lookup) {
+    fn add(&mut self, page: String, l: Lookup) {
         // Er der kun én på siden, er den valgt på forhånd; ellers vælger man selv.
         let only = l.videos.len() == 1;
-        let mut wanted = VecDeque::new();
         self.duplicates += l.duplicates;
         for found in l.videos {
             if self.choices.iter().any(|c| c.found.target == found.target) {
                 continue;
             }
-            let thumb = Thumb::default();
-            let short = Arc::default();
-            wanted.push_back((found.clone(), thumb.data.clone(), Arc::clone(&short)));
-            self.choices.push(Choice { found, page: page.clone(), on: only, thumb, short, job: None });
+            let (thumb, short) = (Thumb::default(), Arc::default());
+            let pic = Pic { found: found.clone(), page: page.clone(), data: thumb.data.clone(), short: Arc::clone(&short), begun: Arc::default() };
+            self.choices.push(Choice { found, page: page.clone(), on: only, thumb, short, pic, job: None });
         }
-        wanted.truncate(60);
-        let wanted = Arc::new(Mutex::new(wanted));
-        for _ in 0..3 {
-            let (wanted, page, ctx) = (wanted.clone(), page.clone(), ctx.clone());
-            thread::spawn(move || {
-                loop {
-                    let Some((f, data, short)) = wanted.lock().unwrap().pop_front() else { break };
-                    let picture = engine::picture(&f, &page);
-                    *data.lock().unwrap() = picture;
-                    ctx.request_repaint();
-                    let real = engine::shorter(&f);
-                    *short.lock().unwrap() = real;
-                    ctx.request_repaint();
-                }
-            });
-        }
+    }
+
+    /// De videoer i listen, hvis titel har alle ordene fra søgefeltet.
+    fn shown(&self) -> Vec<usize> {
+        let words: Vec<String> = self.filter.to_lowercase().split_whitespace().map(String::from).collect();
+        let fits = |c: &Choice| words.is_empty() || { let t = c.found.title.to_lowercase(); words.iter().all(|w| t.contains(w)) };
+        (0..self.choices.len()).filter(|i| fits(&self.choices[*i])).collect()
     }
 
     /// Sætter en af de fundne videoer i kø. Et klip påvirker ikke valget af hele videoen.
     fn enqueue(&mut self, at: usize, clip: Option<(f64, Option<f64>)>) {
-        let want = Want { quality: self.settings.quality.clone(), clip, subs: self.settings.subs.clone() };
+        let want = Want { quality: self.settings.quality.clone(), clip, subs: self.settings.subs.clone(), louder: self.settings.louder };
         let c = &mut self.choices[at];
         if clip.is_none() {
             c.on = false;
@@ -968,6 +1042,8 @@ impl App {
             folder: self.settings.folder.clone(),
             want,
             thumb: c.thumb.clone(),
+            pic: c.pic.clone(),
+            tall: 0.0,
             progress: Arc::new(Mutex::new(Progress { state: State::Waiting, text: String::new(), part: 0.0 })),
             stop: Stop::default(),
         };
@@ -978,11 +1054,21 @@ impl App {
         self.jobs.insert(0, job);
     }
 
-    /// Lukker listen, når der ikke er flere videoer at vælge.
+    /// Lukker listen, når der ikke er flere videoer at vælge. Linket bliver stående, så man kan hente
+    /// den samme video igen som f.eks. MP3.
     fn close_if_done(&mut self) {
         if self.search.is_none() && self.choices.iter().all(Choice::taken) {
             self.choices.clear();
-            self.url.clear();
+        }
+    }
+
+    /// En anden kvalitet er en anden fil: kun det, der er hentet i netop den, er taget.
+    fn mark(&mut self) {
+        let want = Want { quality: self.settings.quality.clone(), ..Default::default() };
+        for c in &mut self.choices {
+            let same = |j: &&Job| j.target == c.found.target && j.want.clip.is_none() && (j.want.quality == want.quality || j.active() && j.want.end() == want.end());
+            c.job = self.jobs.iter().find(same).map(|j| j.progress.clone());
+            c.on &= !c.taken();
         }
     }
 
@@ -1027,6 +1113,11 @@ impl App {
         page_title(ui, "Download videos", "Paste one or more links, find the videos, and pick the ones you want.");
         let ctx = ui.ctx().clone();
         let searching = self.search.is_some();
+        // Søgefeltet til listen er kun i vejen, når der er få videoer.
+        let (many, mut placed) = (self.choices.len() > 4, false);
+        if many && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            ui.memory_mut(|m| m.request_focus(egui::Id::unique("filter")));
+        }
         card(ui, |ui| {
             let field_id = egui::Id::unique("link");
             let edge = if ui.memory(|m| m.has_focus(field_id)) { ACCENT } else { BORDER };
@@ -1036,6 +1127,7 @@ impl App {
                 ui.set_width(field_w);
                 ui.horizontal(|ui| {
                     ui.set_min_height(36.0);
+                    let clear = !searching && !self.url.is_empty();
                     let field = egui::TextEdit::singleline(&mut self.url)
                         .id(field_id)
                         .hint_text("Paste one or more links…")
@@ -1043,7 +1135,7 @@ impl App {
                         .font(FontId::proportional(15.5))
                         .align(egui::Align2::LEFT_CENTER)
                         .min_size(Vec2::new(0.0, 36.0))
-                        .desired_width(ui.available_width() - 92.0);
+                        .desired_width(ui.available_width() - if clear { 124.0 } else { 92.0 });
                     let r = ui.add_enabled(!searching, field);
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         self.find(&ctx, false);
@@ -1051,6 +1143,11 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!searching, plain_button("Paste", 36.0)).clicked() {
                             self.paste(true);
+                        }
+                        if clear && round_cross(ui).on_hover_text("Remove the link").clicked() {
+                            self.url.clear();
+                            self.message = None;
+                            ui.memory_mut(|m| m.request_focus(field_id));
                         }
                     });
                 });
@@ -1070,7 +1167,14 @@ impl App {
             ui.horizontal(|ui| {
                 self.quality_bar(ui, false);
                 self.quality_bar(ui, true);
+                if many && ui.available_width() >= 150.0 {
+                    self.filter_field(ui);
+                    placed = true;
+                }
             });
+            if many && !placed {
+                self.filter_field(ui);
+            }
             if let Some(s) = &self.search {
                 ui.add_space(4.0);
                 let done = s.watch.finish.load(Ordering::Relaxed);
@@ -1078,6 +1182,7 @@ impl App {
                     ui.add(egui::Spinner::new().size(18.0).color(ACCENT));
                     if s.shown && !done {
                         let found = match s.watch.found.load(Ordering::Relaxed) {
+                            n if engine::has_comments(&self.looked) => format!("Log in, then scroll through the comments. Videos found so far: {n}"),
                             0 => "Start the video in the browser window. Log in first if you need to.".into(),
                             1 => "1 video found so far.".into(),
                             n => format!("{n} videos found so far."),
@@ -1091,7 +1196,15 @@ impl App {
                     } else {
                         let stage = s.watch.stage.lock().unwrap().clone();
                         let at = s.at.load(Ordering::Relaxed) + 1;
-                        ui.label(RichText::new(if s.links > 1 { format!("Link {at} of {}  ·  {stage}", s.links) } else { stage }).color(DIM));
+                        let text = if s.links > 1 { format!("Link {at} of {}  ·  {stage}", s.links) } else { stage };
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // Uret viser, at der stadig arbejdes, når et trin tager tid.
+                            let passed = s.begun.elapsed().as_secs();
+                            if passed >= 3 {
+                                ui.label(RichText::new(length_text(passed as f64)).size(13.0).color(DIM));
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(RichText::new(text).color(DIM)).truncate()));
+                        });
                     }
                 });
             } else if self.message.is_some() || !self.choices.is_empty() {
@@ -1099,7 +1212,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     // Kun når der lige er søgt på netop det link, der står i feltet.
-                    let again = self.looked == self.url.trim() && !self.looked.is_empty() && sniff::browser().is_some();
+                    let again = !self.looked.is_empty() && engine::links_in(&self.url) == [self.looked.as_str()] && sniff::browser().is_some();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if again {
                             open = ui.add(plain_button("Open in browser", 34.0)).on_hover_text("Opens the page in a separate browser window. Log in or start the video there, and VideoHunter picks it up.").clicked();
@@ -1107,6 +1220,7 @@ impl App {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let (text, color) = match &self.message {
                                 Some((t, c)) => (t.clone(), *c),
+                                None if again && engine::has_comments(&self.looked) => ("Videos in the comments? X only shows them when you log in.".into(), DIM),
                                 None if again => ("Not the video you wanted? Start it yourself in a browser window.".into(), DIM),
                                 None => return,
                             };
@@ -1120,14 +1234,20 @@ impl App {
             }
         });
         ui.add_space(18.0);
+        let mut wanted = VecDeque::new();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if !self.choices.is_empty() {
-                self.choice_list(ui);
+                self.choice_list(ui, &mut wanted);
                 ui.add_space(22.0);
             }
-            self.job_list(ui);
+            self.job_list(ui, &mut wanted);
             ui.add_space(20.0);
         });
+        let some = !wanted.is_empty();
+        *self.wall.0.lock().unwrap() = wanted;
+        if some {
+            self.wall.1.notify_all();
+        }
     }
 
     /// Valgene for video eller for kun lyd.
@@ -1136,23 +1256,58 @@ impl App {
         if let Some(key) = choose(ui, audio.then_some(("♪", "Audio only")), items, &self.settings.quality) {
             self.settings.quality = key.into();
             self.settings.save();
+            self.mark();
         }
     }
 
-    fn choice_list(&mut self, ui: &mut egui::Ui) {
+    /// Feltet, der søger i titlerne på de videoer, der er fundet.
+    fn filter_field(&mut self, ui: &mut egui::Ui) {
+        let id = egui::Id::unique("filter");
+        let edge = if ui.memory(|m| m.has_focus(id)) { ACCENT } else { BORDER };
+        egui::Frame::NONE.fill(BG).stroke(Stroke::new(1.0, edge)).corner_radius(11).inner_margin(Margin { left: 12, right: 4, top: 4, bottom: 4 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let clear = !self.filter.is_empty();
+                let field = egui::TextEdit::singleline(&mut self.filter)
+                    .id(id)
+                    .hint_text("Search titles…")
+                    .frame(egui::Frame::NONE)
+                    .font(FontId::proportional(14.0))
+                    .align(egui::Align2::LEFT_CENTER)
+                    .min_size(Vec2::new(0.0, 32.0))
+                    .desired_width(ui.available_width() - if clear { 36.0 } else { 0.0 });
+                ui.add(field);
+                if clear && ui.add(plain_button("×", 32.0).min_size(Vec2::splat(32.0))).on_hover_text("Show all videos").clicked() {
+                    self.filter.clear();
+                }
+            });
+        });
+    }
+
+    fn choice_list(&mut self, ui: &mut egui::Ui, wanted: &mut VecDeque<Pic>) {
         let (mut go, mut close, mut show, mut one) = (false, false, None, None);
         let count = self.choices.len();
+        let shown = self.shown();
         let chosen = self.choices.iter().filter(|c| c.on).count();
-        let free = self.choices.iter().filter(|c| !c.taken()).count();
+        // "Select all" gælder kun dem, der kan ses.
+        let picked = shown.iter().filter(|i| self.choices[**i].on).count();
+        let free = shown.iter().filter(|i| !self.choices[**i].taken()).count();
         ui.horizontal(|ui| {
             ui.set_min_height(44.0);
             ui.vertical(|ui| {
                 // Plads til knapperne; i et smalt vindue brydes teksten over to linjer.
                 ui.set_max_width(ui.available_width() - if count > 1 { 370.0 } else { 260.0 });
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(if count == 1 { "1 video found".into() } else { format!("{count} videos found") }).font(semi(18.0)));
+                let title = match count {
+                    _ if shown.len() < count => format!("{} of {count} videos", shown.len()),
+                    1 => "1 video found".into(),
+                    _ => format!("{count} videos found"),
+                };
+                ui.label(RichText::new(title).font(semi(18.0)));
                 let mut hint = "Click a picture to watch the video.".to_string();
                 match self.duplicates {
+                    _ if shown.is_empty() => hint = "No title has all of those words.".into(),
+                    _ if chosen > picked => hint = format!("{} of the selected videos are hidden by your search.", chosen - picked),
                     0 => {}
                     1 => hint += " 1 duplicate was removed.",
                     n => hint += &format!(" {n} duplicates were removed."),
@@ -1167,8 +1322,11 @@ impl App {
                 };
                 go = pink_button(ui, &label, Vec2::new(142.0, 38.0), chosen > 0);
                 close = ui.add(plain_button("Close list", 38.0)).clicked();
-                if free > 1 && ui.add(plain_button(if chosen == free { "Select none" } else { "Select all" }, 38.0)).clicked() {
-                    self.choices.iter_mut().for_each(|c| c.on = chosen != free && !c.taken());
+                if free > 1 && ui.add(plain_button(if picked == free { "Select none" } else { "Select all" }, 38.0)).clicked() {
+                    for &i in &shown {
+                        let c = &mut self.choices[i];
+                        c.on = picked != free && !c.taken();
+                    }
                 }
             });
         });
@@ -1181,10 +1339,19 @@ impl App {
         let wide = (room - gap * (columns - 1.0)) / columns;
         let picture_h = (wide * 9.0 / 16.0).round();
         ui.spacing_mut().item_spacing = Vec2::splat(gap);
-        for (row, tiles) in self.choices.chunks_mut(columns as usize).enumerate() {
+        for tiles in shown.chunks(columns as usize) {
+            let place = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(room, picture_h + 50.0));
+            // Billederne lige uden for vinduet hentes også, så de er klar, når der rulles.
+            if place.expand(400.0).intersects(ui.clip_rect()) {
+                wanted.extend(tiles.iter().map(|i| &self.choices[*i].pic).filter(|p| !p.begun.load(Ordering::Relaxed)).cloned());
+            }
+            if !ui.is_rect_visible(place) {
+                ui.allocate_exact_size(place.size(), egui::Sense::hover());
+                continue;
+            }
             ui.horizontal(|ui| {
-                for (n, c) in tiles.iter_mut().enumerate() {
-                    let i = row * columns as usize + n;
+                for &i in tiles {
+                    let c = &mut self.choices[i];
                     let (rect, tile) = ui.allocate_exact_size(Vec2::new(wide, picture_h + 50.0), egui::Sense::click());
                     let short = *c.short.lock().unwrap();
                     let about = match (short, c.found.duration) {
@@ -1251,7 +1418,7 @@ impl App {
             });
         }
         if let Some(i) = show {
-            self.preview = Some(Preview::new(ui.ctx(), i, &self.choices[i].found));
+            self.preview = Some(Preview::new(ui.ctx(), i, &self.choices[i].found, self.settings.sound));
         }
         if let Some(i) = one {
             self.enqueue(i, None);
@@ -1267,8 +1434,10 @@ impl App {
     fn preview_window(&mut self, ctx: &egui::Context) {
         let Some(mut p) = self.preview.take() else { return };
         let Some(c) = self.choices.get(p.at) else { return p.halt() };
-        let count = self.choices.len();
-        let (pos, length, ended, error) = {
+        // Forrige og næste følger det, søgefeltet viser.
+        let order = self.shown();
+        let (count, spot) = (order.len(), order.iter().position(|i| *i == p.at).unwrap_or(0));
+        let (pos, length, ended, error, silent) = {
             let mut s = p.screen.lock().unwrap();
             if let Some(f) = s.frame.take() {
                 let img = egui::ColorImage::from_rgba_unmultiplied([engine::VIEW.0, engine::VIEW.1], &f);
@@ -1278,7 +1447,7 @@ impl App {
                 }
                 s.error = None;
             }
-            (s.pos, s.length, s.ended, s.error.clone())
+            (s.pos, s.length, s.ended, s.error.clone(), s.silent)
         };
         let mut act = Do::Nothing;
         let frame = egui::Frame::NONE.fill(CARD).stroke(Stroke::new(1.0, BORDER)).corner_radius(18).inner_margin(Margin::same(18));
@@ -1290,7 +1459,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if count > 1 {
-                        ui.label(RichText::new(format!("{} of {count}", p.at + 1)).size(13.0).color(DIM));
+                        ui.label(RichText::new(format!("{} of {count}", spot + 1)).size(13.0).color(DIM));
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(&c.found.title).font(semi(16.0))).truncate());
@@ -1321,6 +1490,13 @@ impl App {
                 let on = p.tex.is_some() && error.is_none();
                 let label = if running { "Pause" } else if ended { "Replay" } else { "Play" };
                 toggle |= ui.add_enabled(on, plain_button(label, 32.0).min_size(Vec2::new(78.0, 32.0))).clicked();
+                let sound = p.sound.load(Ordering::Relaxed) && !silent;
+                let label = if silent { "No sound" } else if sound { "🔊  Sound on" } else { "🔇  Sound off" };
+                if ui.add_enabled(on && !silent, plain_button(label, 32.0).min_size(Vec2::new(112.0, 32.0))).clicked() {
+                    p.sound.store(!sound, Ordering::Relaxed);
+                    self.settings.sound = !sound;
+                    self.settings.save();
+                }
                 let total = length.unwrap_or(0.0);
                 let cut = (total > 0.0 && p.cut != (None, None)).then(|| ((p.cut.0.unwrap_or(0.0) / total) as f32, p.cut.1.map_or(1.0, |b| (b / total) as f32)));
                 let t = p.drag.unwrap_or(pos).min(total);
@@ -1375,11 +1551,11 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if count > 1 {
-                    if ui.add_enabled(p.at > 0, plain_button("‹  Previous", 38.0)).clicked() {
-                        act = Do::Show(p.at - 1);
+                    if ui.add_enabled(spot > 0, plain_button("‹  Previous", 38.0)).clicked() {
+                        act = Do::Show(order[spot - 1]);
                     }
-                    if ui.add_enabled(p.at + 1 < count, plain_button("Next  ›", 38.0)).clicked() {
-                        act = Do::Show(p.at + 1);
+                    if ui.add_enabled(spot + 1 < count, plain_button("Next  ›", 38.0)).clicked() {
+                        act = Do::Show(order[spot + 1]);
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1390,7 +1566,6 @@ impl App {
                     if ui.add(plain_button("Close", 38.0)).clicked() {
                         act = Do::Close;
                     }
-                    ui.label(RichText::new("No sound").size(13.0).color(DIM));
                 });
             });
         });
@@ -1402,7 +1577,7 @@ impl App {
             Do::Close => p.halt(),
             Do::Show(i) => {
                 p.halt();
-                self.preview = Some(Preview::new(ctx, i, &self.choices[i].found));
+                self.preview = Some(Preview::new(ctx, i, &self.choices[i].found, self.settings.sound));
             }
             Do::Fetch(Some(clip)) => {
                 self.enqueue(p.at, Some(clip));
@@ -1413,14 +1588,14 @@ impl App {
                 p.halt();
                 self.enqueue(p.at, None);
                 // Vis den næste, der ikke er taget, også forfra i listen.
-                let next = (p.at + 1..count).chain(0..p.at).find(|i| !self.choices[*i].taken());
-                self.preview = next.map(|i| Preview::new(ctx, i, &self.choices[i].found));
+                let next = order.iter().skip(spot + 1).chain(order.iter().take(spot)).copied().find(|i| !self.choices[*i].taken());
+                self.preview = next.map(|i| Preview::new(ctx, i, &self.choices[i].found, self.settings.sound));
                 self.close_if_done();
             }
         }
     }
 
-    fn job_list(&mut self, ui: &mut egui::Ui) {
+    fn job_list(&mut self, ui: &mut egui::Ui, wanted: &mut VecDeque<Pic>) {
         if self.jobs.is_empty() {
             if self.choices.is_empty() {
                 ui.add_space((ui.available_height() * 0.5 - 90.0).max(24.0));
@@ -1446,6 +1621,16 @@ impl App {
         let mut retry = None;
         let line = line_up(&self.queue);
         for (i, j) in self.jobs.iter_mut().enumerate() {
+            // Det, der er rullet væk, skal kun fylde.
+            let place = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), j.tall));
+            if j.tall > 0.0 && !ui.is_rect_visible(place) {
+                ui.allocate_exact_size(place.size(), egui::Sense::hover());
+                continue;
+            }
+            if !j.pic.begun.load(Ordering::Relaxed) {
+                wanted.push_back(j.pic.clone());
+            }
+            let top = ui.cursor().top();
             let p = j.progress.lock().unwrap().clone();
             let part = glide(ui.ctx(), &j.progress, p.part);
             ui.push_id(i, |ui| {
@@ -1511,6 +1696,7 @@ impl App {
                     });
                 });
             });
+            j.tall = ui.min_rect().bottom() - top;
         }
         if let Some(i) = retry {
             let j = &mut self.jobs[i];
@@ -1546,6 +1732,13 @@ impl App {
                 ui.add_space(4.0);
                 if let Some(key) = choose(ui, None, engine::SUBTITLES.into_iter().map(|s| (s.0, s.1)), &self.settings.subs) {
                     self.settings.subs = key.into();
+                    self.settings.save();
+                }
+            });
+            ui.add_space(14.0);
+            card(ui, |ui| {
+                ui.label(RichText::new("Sound").font(semi(16.0)));
+                if switch(ui, &mut self.settings.louder, "Turn up the volume of quiet videos and music") {
                     self.settings.save();
                 }
             });
@@ -1830,7 +2023,6 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     /// Tegner programmet uden et vindue og giver det rigtige musehændelser.
     struct Hand {
@@ -1900,6 +2092,7 @@ mod tests {
         let mut app = App::make(&ctx);
         app.settings.auto_paste = false;
         app.settings.history = true;
+        app.settings.sound = false;
         app.settings.quality = "1080".into();
         app.settings.folder = PathBuf::from(std::env::var("VH_OUT").unwrap()).join(format!("vindue {page}"));
         app.url = format!("{}/{page}", std::env::var("VH_TEST").unwrap());
@@ -1925,9 +2118,14 @@ mod tests {
         h.click(p.x, p.y - 60.0); // billedet
         h.until("afspilning", playing);
 
-        let (x, y) = (h.at("Pause").x, h.at("Pause").y); // skyderen ligger til højre for knappen
-        h.button(x + 80.0, y, true);
-        h.frame(vec![egui::Event::PointerMoved(egui::pos2(x + 250.0, y))]);
+        assert!(!h.app.settings.sound);
+        h.press("🔇  Sound off");
+        h.at("🔊  Sound on");
+        assert!(h.app.settings.sound && h.app.preview.as_ref().unwrap().sound.load(Ordering::Relaxed));
+
+        let (x, y) = (h.at("Pause").x, h.at("Pause").y); // skyderen ligger til højre for knapperne
+        h.button(x + 200.0, y, true);
+        h.frame(vec![egui::Event::PointerMoved(egui::pos2(x + 300.0, y))]);
         h.frame(vec![egui::Event::PointerMoved(egui::pos2(x + 410.0, y))]);
         h.button(x + 410.0, y, false);
         h.frame(vec![]);
@@ -1945,6 +2143,8 @@ mod tests {
         h.press("Next  ›");
         assert_eq!(h.app.preview.as_ref().unwrap().at, 1);
         h.until("næste video", playing);
+        h.press("🔊  Sound on"); // valget følger med til den næste
+        assert!(!h.app.settings.sound);
         h.press("Close");
         assert!(h.app.preview.is_none() && h.app.jobs.is_empty() && h.app.choices.len() == 2);
     }
@@ -1965,6 +2165,19 @@ mod tests {
         assert!(h.app.preview.is_none() && h.app.choices.is_empty() && h.app.jobs.len() == 1);
         h.until("hentet", |a| matches!(a.jobs[0].state(), State::Done { .. }));
         assert_eq!(std::fs::read_dir(&h.app.settings.folder).unwrap().count(), 1);
+
+        // Linket står der endnu, så den samme video kan hentes som MP3.
+        assert!(h.app.url.ends_with("en.html"));
+        h.press("MP3");
+        h.press("Find videos");
+        h.until("listen igen", |a| a.choices.len() == 1);
+        h.press("Save");
+        h.until("begge hentet", |a| a.jobs.len() == 2 && a.jobs.iter().all(|j| matches!(j.state(), State::Done { existed: false, .. })));
+        assert_eq!(std::fs::read_dir(&h.app.settings.folder).unwrap().count(), 2);
+        // Krydset sidder lige før Paste.
+        let p = h.at("Paste");
+        h.click(p.x - 58.0, p.y);
+        assert!(h.app.url.is_empty());
     }
 
     #[test]
@@ -1996,8 +2209,87 @@ mod tests {
         });
         assert_eq!(std::fs::read_dir(&h.app.settings.folder).unwrap().count(), 3);
         assert_eq!(h.app.choices.iter().filter(|c| c.taken()).count(), 3);
+        h.press("MP3"); // en anden slags fil kan hentes af de samme videoer
+        assert_eq!(h.app.choices.iter().filter(|c| c.taken()).count(), 0);
+        h.press("1080p");
+        assert_eq!(h.app.choices.iter().filter(|c| c.taken()).count(), 3);
         h.press("Close list");
         assert!(h.app.choices.is_empty() && h.app.jobs.len() == 3);
+    }
+
+    /// En lang liste, som fra en kanal. Der er ingen billeder at hente.
+    fn long(h: &mut Hand, count: usize) {
+        let videos = (0..count).map(|i| Found {
+            title: format!("{} nr. {i}", if i % 10 == 0 { "Blender Ærø Tips" } else { "Åben film" }),
+            duration: Some(60.0), height: None, thumb: None, stream: None,
+            target: Target::new(&format!("https://a.example/{i}"), None),
+        }).collect();
+        h.app.add("https://a.example".into(), Lookup { videos, duplicates: 0 });
+        h.frame(vec![]);
+    }
+
+    #[test]
+    #[ignore]
+    fn net_vindue_soeg_i_listen() {
+        let mut h = hand("en.html");
+        long(&mut h, 3);
+        assert!(!h.texts.iter().any(|t| t.0 == "Search titles…")); // få videoer: intet felt
+        h.app.choices.clear();
+        long(&mut h, 100);
+        h.press("Search titles…");
+        h.frame(vec![egui::Event::Text("tips ÆRØ".into())]);
+        h.frame(vec![]);
+        h.at("10 of 100 videos");
+        assert!(h.app.shown().iter().all(|i| i % 10 == 0));
+        // Kun dem, der kan ses, bliver valgt, og de bliver ved med at være det.
+        h.press("Select all");
+        assert_eq!(h.app.choices.iter().filter(|c| c.on).count(), 10);
+        h.app.filter = "nr. 57".into();
+        h.frame(vec![]);
+        h.at("1 of 100 videos");
+        h.at("10 of the selected videos are hidden by your search.");
+        h.at("Download 10 videos");
+        h.app.filter = "findes ikke".into();
+        h.frame(vec![]);
+        h.at("No title has all of those words.");
+        h.press("×");
+        h.at("100 videos found");
+        h.app.filter = "tips".into();
+        h.app.preview = Some(Preview::new(&h.ctx, 10, &h.app.choices[10].found, false));
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.at("2 of 10");
+        h.press("Next  ›");
+        assert_eq!(h.app.preview.as_ref().unwrap().at, 20);
+    }
+
+    #[test]
+    #[ignore]
+    fn net_vindue_lang_liste_er_let() {
+        let mut h = hand("en.html");
+        long(&mut h, 1500);
+        let begun = || h.app.choices.iter().filter(|c| c.pic.begun.load(Ordering::Relaxed)).count();
+        for _ in 0..200 {
+            if begun() >= 6 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!((3..60).contains(&begun()), "{} billeder", begun()); // kun dem omkring vinduet
+        let pace = |h: &mut Hand| {
+            let t = Instant::now();
+            (0..40).for_each(|_| h.frame(vec![]));
+            t.elapsed().as_secs_f64() * 1000.0 / 40.0
+        };
+        let list = pace(&mut h);
+        let progress = || Arc::new(Mutex::new(Progress { state: State::Done { file: "x".into(), existed: false }, text: String::new(), part: 1.0 }));
+        let jobs: Vec<Job> = h.app.choices.iter().map(|c| Job { title: c.found.title.clone(), page: String::new(), target: c.found.target.clone(), folder: "x".into(), want: Want::default(), thumb: c.thumb.clone(), pic: c.pic.clone(), tall: 0.0, progress: progress(), stop: Stop::default() }).collect();
+        h.app.choices.clear();
+        h.app.jobs = jobs;
+        h.frame(vec![]);
+        let jobs = pace(&mut h);
+        println!("liste {list:.2} ms, hentninger {jobs:.2} ms pr. billede");
+        assert!(list < 8.0 && jobs < 8.0, "liste {list:.2} ms, hentninger {jobs:.2} ms");
     }
 
     #[test]
@@ -2058,7 +2350,7 @@ mod tests {
         let url = std::env::var("VH_TEST").unwrap() + "/a.mp4";
         let mut l = engine::lookup(&url, &Stop::default(), &Watch::default()).unwrap().unwrap();
         l.videos[0].duration = Some(2509.0); // siden påstår 41:49
-        h.app.add(&h.ctx.clone(), url, l);
+        h.app.add(url, l);
         h.until("den rigtige længde", |a| a.choices[0].short.lock().unwrap().is_some());
         assert!(h.texts.iter().any(|t| t.0.starts_with("Preview only  ·  0:08")) && !h.texts.iter().any(|t| t.0.contains("41:49")), "{:?}", h.texts);
     }

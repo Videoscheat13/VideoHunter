@@ -20,10 +20,14 @@ The exe isn't code-signed, so Windows may say "Windows protected your PC" the fi
 - **Pick before you download**: nothing is downloaded until you choose it. Click a picture to watch the video first.
 - **Most sites**: yt-dlp is tried first. If it finds nothing, a hidden Chrome or Edge opens the page and looks for the video there.
 - **Open in browser**: for pages where you have to log in or press play yourself. The browser profile is temporary and is deleted afterwards.
+- **Videos in comments on X**: press **Open in browser**, log in, and scroll through the comments. Every comment with a video ends up in the list.
 - **Several links at once**: paste a whole list.
+- **Search in the list**: a channel can have hundreds of videos. Type a few words to see only the titles that have them.
 - **Queue**: videos are downloaded one at a time. Add more while one is downloading, and they wait in line.
+- **Preview with sound**: watch a video before you save it, and turn the sound on or off.
 - **Clips**: mark a start and an end in the preview and save only that part.
 - **Quality**: Best, 4K, 1440p, 1080p, 720p, 480p, 360p, or sound only as MP3, M4A or WAV.
+- **Louder sound**: quiet videos and music are turned up without crackling. Turn it off under **Settings → Sound**.
 - **Subtitles**: Danish, English, both or all, saved inside the video file when the site has them.
 - **History**: a list of what you have downloaded, kept only on your PC.
 - **Browser button**: an extension for Chrome and Edge that sends the page you are on to VideoHunter. Set it up under **Settings → Browser button**.
